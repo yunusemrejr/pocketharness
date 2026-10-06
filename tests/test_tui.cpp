@@ -264,6 +264,24 @@ struct TuiFixture {
 };
 }  // namespace
 
+TEST(tui_Reminders_Register_List_Clear_Without_Starting_A_Turn) {
+    for (bool lineMode : {false, true}) {
+        TuiFixture fixture(80, 24, lineMode);
+        CHECK(fixture.ready());
+        CHECK(fixture.send("/reminder Preserve API compatibility.\r"));
+        CHECK(fixture.waitFor("reminder saved; repeats every 5 min during active work"));
+        CHECK(fixture.send("/reminder list\r"));
+        CHECK(fixture.waitFor("1) Preserve API compatibility."));
+        CHECK(fixture.output.find("REPLY:") == std::string::npos);
+        CHECK(fixture.send("Hello\r"));
+        CHECK(fixture.waitFor("REPLY:\"Hello\""));
+        CHECK(fixture.send("/reminder clear\r"));
+        CHECK(fixture.waitFor("reminders cleared"));
+        CHECK(fixture.quit());
+    }
+    return "";
+}
+
 TEST(tui_Followup_Typed_During_Response) {
     TuiFixture t;
     CHECK(t.ready());

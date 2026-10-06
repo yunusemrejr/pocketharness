@@ -2,11 +2,17 @@
 #include "wisdom.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <filesystem>
+#include <set>
+#include <sys/stat.h>
 #include <vector>
 
 #include "brain.h"
 #include "common.h"
 #include "config.h"
+#include "kit_lint.h"
+#include "sandbox.h"
 
 namespace pocket {
 
@@ -104,6 +110,97 @@ std::string wisdomFor(const std::string& request, size_t maxBytes) {
         out += sec;
     }
     return out;
+}
+
+Result<std::string> projectMemory(const std::string& workspace, const std::string& query, size_t maxBytes, size_t minTerms) {
+    if (workspace.empty() || !maxBytes) return Result<std::string>::Ok("");
+    struct stat status{};
+    std::string directory = workspace + "/.pocket";
+    if (lstat(directory.c_str(), &status) != 0) {
+        if (errno == ENOENT) return Result<std::string>::Ok("");
+        return Result<std::string>::Err("cannot inspect project memory directory");
+    }
+    if (!S_ISDIR(status.st_mode)) return Result<std::string>::Err("project memory directory must be a real directory");
+    std::vector<std::string> paths;
+    if (lstat((directory + "/memory.md").c_str(), &status) == 0) paths.push_back(".pocket/memory.md");
+    else if (errno != ENOENT) return Result<std::string>::Err("cannot inspect project memory file");
+    if (lstat((directory + "/notes").c_str(), &status) == 0) {
+        if (!S_ISDIR(status.st_mode)) return Result<std::string>::Err("project notes directory must be a real directory");
+        std::error_code error;
+        std::filesystem::directory_iterator it(directory + "/notes", error), end;
+        size_t visited = 0;
+        while (!error && it != end && visited++ < 256) {
+            if (it->path().extension() == ".md") paths.push_back(".pocket/notes/" + it->path().filename().string());
+            if (paths.size() > 16) return Result<std::string>::Err("project memory exceeds 16 files; use read for selected files");
+            it.increment(error);
+        }
+        if (error || it != end) return Result<std::string>::Err("project notes scan incomplete (access or directory limit)");
+    } else if (errno != ENOENT) return Result<std::string>::Err("cannot inspect project notes directory");
+    std::sort(paths.begin(), paths.end());
+    static const std::set<std::string> common = {"a", "an", "and", "are", "as", "at", "be", "by", "can", "continue", "do", "for", "from", "fix", "how", "i", "in", "is", "it", "make", "of", "on", "or", "please", "project", "the", "this", "to", "use", "with", "work", "you"};
+    std::set<std::string> terms;
+    for (const auto& term : words(query)) if (!common.count(term) && terms.size() < 64) terms.insert(term);
+    if (terms.size() < minTerms || paths.empty()) return Result<std::string>::Ok("");
+    auto authority = authorityInit(workspace, {}, {}, false);
+    if (!authority.ok) return Result<std::string>::Err(authority.error);
+    struct Close { Authority& auth; ~Close() { authorityClose(auth); } } close{authority.value};
+    struct Block { std::string path, text; size_t line; };
+    std::vector<Block> blocks;
+    size_t total = 0;
+    for (const auto& path : paths) {
+        if (lstat((workspace + "/" + path).c_str(), &status) != 0 || !S_ISREG(status.st_mode))
+            return Result<std::string>::Err("project memory must contain regular files");
+        auto content = boxRead(authority.value, path, std::min<size_t>(32768, 131072 - total), true);
+        if (!content.ok) return Result<std::string>::Err("project memory read incomplete: " + content.error);
+        total += content.value.size();
+        if (content.value.find('\0') != std::string::npos || containsCredentials(content.value)) continue;
+        Block block{path, "", 1};
+        auto flush = [&] {
+            if (!trim(block.text).empty()) blocks.push_back(block);
+            block.text.clear();
+        };
+        size_t line = 0;
+        std::string fence;
+        for (const auto& text : splitLines(content.value)) {
+            ++line;
+            if (fence.empty() && startsWith(text, "#")) { flush(); block.line = line; }
+            block.text += text + "\n";
+            std::string trimmed = trim(text);
+            if (fence.empty()) {
+                if (startsWith(trimmed, "```")) fence = "```";
+                else if (startsWith(trimmed, "~~~")) fence = "~~~";
+            } else if (startsWith(trimmed, fence)) fence.clear();
+        }
+        flush();
+    }
+    std::vector<std::string> documents;
+    for (const auto& block : blocks) documents.push_back(block.text);
+    std::vector<std::string> queries(terms.begin(), terms.end());
+    auto scores = bm25(documents, join(queries, " "));
+    std::vector<size_t> order;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        auto tokens = words(blocks[i].text);
+        std::set<std::string> present(tokens.begin(), tokens.end());
+        size_t matches = 0;
+        for (const auto& term : terms) matches += present.count(term);
+        if (scores[i] > 0 && matches >= minTerms) order.push_back(i);
+    }
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return scores[a] > scores[b]; });
+    std::string output;
+    size_t selected = 0;
+    for (size_t i : order) {
+        std::string path = blocks[i].path;
+        for (unsigned char c : path) if (c < 32 || c == 127) { path = json::stringify(path); break; }
+        std::string section = path + ":" + std::to_string(blocks[i].line) + "\n" + blocks[i].text + "\n";
+        if (output.size() + section.size() > maxBytes) continue; // Never clip a constraint in half.
+        output += section;
+        if (++selected == 3) break;
+    }
+    if (output.empty() && !order.empty()) {
+        std::string omitted = "matching project note exceeds the retrieval budget; read " + blocks[order.front()].path + "\n";
+        if (omitted.size() <= maxBytes) output = omitted;
+    }
+    return Result<std::string>::Ok(std::move(output));
 }
 
 }  // namespace pocket

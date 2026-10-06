@@ -131,6 +131,7 @@ void Agent::ensureMeta() {
     }
     system_ = meta.systemPrompt;
     orSessionId_ = meta.orSessionId;
+    reminders_ = meta.reminders;
 }
 
 VoidResult Agent::restore(const std::string& sessionId) {
@@ -217,6 +218,7 @@ VoidResult Agent::restore(const std::string& sessionId) {
             // directions, skipping harness-only continuation annotations.
             if (m.originalRequest.empty() && !startsWith(ev.text, "[harness]") &&
                 !startsWith(ev.text, "[overseer") && !startsWith(ev.text, "[double]") &&
+                !startsWith(ev.text, "[user reminder") && !startsWith(ev.text, "[project memory") &&
                 !startsWith(ev.text, "[workspace activity")) {
                 if (originalRequest_.empty()) originalRequest_ = ev.text.substr(0, 65536);
                 latestRequest_ = ev.text.substr(0, 65536);
@@ -225,6 +227,8 @@ VoidResult Agent::restore(const std::string& sessionId) {
             m.images = std::move(imgBuf);
             imgBuf.clear();
             messages_.push_back(std::move(m));
+        } else if (ev.type == "reminder" || ev.type == "memory") {
+            messages_.push_back(ChatMessage{"user", ev.text, {}, ""});
         } else if (ev.type == "image") {
             // A missing file (wiped state dir) drops the payload, but the
             // text marker in the user message still describes it.
@@ -365,6 +369,7 @@ void Agent::saveStats() {
     m.latestRequest = latestRequest_;
     m.doubleEnabled = double_;
     m.doubles = stats_.doubles;
+    m.reminders = reminders_;
     auto saved = sessionSaveMeta(opts_.sessionId, m);
     if (!saved.ok) persistenceError_ = saved.error;
     if (!opts_.parentUsageDir.empty()) {
@@ -560,7 +565,9 @@ long Agent::contextUsed() const {
 long Agent::completionBudget() const {
     long base = opts_.maxTokens > 0 ? opts_.maxTokens : opts_.model.options.maxTokens;
     base = std::clamp(base, 1L, 1048576L);
-    return std::min(base * outputBoost_, std::min(1048576L, std::max(1L, contextMax() / 4)));
+    // A user's explicit --max-tokens is a ceiling, not a starting suggestion.
+    long boost = opts_.maxTokens > 0 ? 1 : outputBoost_;
+    return std::min(base * boost, std::min(1048576L, std::max(1L, contextMax() / 4)));
 }
 
 std::string validateHistory(const std::vector<ChatMessage>& msgs) {
@@ -636,8 +643,11 @@ Result<ChatResponse> Agent::requestOnce() {
     req.system = system_;  // frozen prefix: byte-identical every request
     req.messages = messages_;  // results were capped once on arrival
     req.tools = toolDefs_;     // fixed schemas in fixed order
-    req.thinking = calmNext_ ? "off" : effectiveThinking();
-    if (!calmNext_ && opts_.thinking == "adaptive" && req.model.provider.protocol == "anthropic")
+    // Empty-reply recovery may calm an adaptive OpenAI-style request, but it
+    // must preserve explicit thinking and Anthropic's stable cache settings.
+    bool calm = calmNext_ && opts_.thinking == "adaptive" && req.model.provider.protocol != "anthropic";
+    req.thinking = calm ? "off" : effectiveThinking();
+    if (opts_.thinking == "adaptive" && req.model.provider.protocol == "anthropic")
         req.thinking = "high";  // stable per-model cache prefix
     calmNext_ = false;
     req.stream = true;
@@ -895,6 +905,8 @@ std::string Agent::compactNow() {
     else if (!originalRequest_.empty()) constraints = "[Original user request]\n" + originalRequest_ + "\n";
     if (!latestRequest_.empty() && latestRequest_ != originalRequest_ && latestRequest_ != goal_)
         constraints += "[Latest user direction]\n" + latestRequest_ + "\n";
+    for (const auto& reminder : reminders_)
+        constraints += "[Standing user reminder]\n" + reminder.text + "\n";
     if (old.size() > 120000) old = old.substr(old.size() - 120000);
     ChatRequest req;
     req.model = opts_.fast.empty() ? opts_.model : opts_.fast[0];  // cheaper summarizer when set
@@ -1847,6 +1859,64 @@ std::string Agent::setDouble(bool on) {
     return persistenceError_.empty() ? "" : "session persistence failed: " + persistenceError_;
 }
 
+std::string Agent::addReminder(const std::string& input) {
+    if (!persistenceError_.empty()) return "session persistence failed: " + persistenceError_;
+    std::string text = trim(input);
+    if (text.empty() || text.size() > kMaxReminderBytes || text.find('\0') != std::string::npos)
+        return "reminder must contain 1..4000 bytes without NUL characters";
+    for (const auto& reminder : reminders_)
+        if (reminder.text == text) return "";
+    if (reminders_.size() >= kMaxReminders) return "at most 8 reminders; use /reminder clear first";
+    int64_t now = opts_.reminderClock();
+    if (now < 0 || now > 8640000000000000LL - kReminderIntervalMs) return "invalid reminder clock";
+    reminders_.push_back({text, now + kReminderIntervalMs});
+    saveStats();
+    if (!persistenceError_.empty()) {
+        reminders_.pop_back();
+        return "session persistence failed: " + persistenceError_;
+    }
+    // A slash command must not consume the user's pending image attachments.
+    std::string note = "[user reminder: standing instruction, repeats during active work]\n" + text;
+    messages_.push_back(ChatMessage{"user", note, {}, ""});
+    appendSession({"reminder", note, "", "", "", true});
+    return persistenceError_.empty() ? "" : "session persistence failed: " + persistenceError_;
+}
+
+std::string Agent::clearReminders() {
+    if (!persistenceError_.empty()) return "session persistence failed: " + persistenceError_;
+    if (reminders_.empty()) return "";
+    auto previous = std::move(reminders_);
+    reminders_.clear();
+    saveStats();
+    if (!persistenceError_.empty()) {
+        reminders_ = std::move(previous);
+        return "session persistence failed: " + persistenceError_;
+    }
+    const std::string note = "[user reminders] The user cleared the recurring reminder schedule.";
+    messages_.push_back(ChatMessage{"user", note, {}, ""});
+    appendSession({"reminder", note, "", "", "", true});
+    return persistenceError_.empty() ? "" : "session persistence failed: " + persistenceError_;
+}
+
+void Agent::deliverReminders() {
+    if (reminders_.empty() || !persistenceError_.empty() || (opts_.cancel && opts_.cancel->load())) return;
+    int64_t now = opts_.reminderClock();
+    if (now < 0 || now > 8640000000000000LL - kReminderIntervalMs) return;
+    std::string note;
+    for (const auto& reminder : reminders_)
+        if (reminder.nextAtMs <= now) note += "\n" + reminder.text + "\n";
+    if (note.empty()) return;
+    note = "[user reminders: standing instructions for the current work]" + note;
+    messages_.push_back(ChatMessage{"user", note, {}, ""});
+    appendSession({"reminder", note, "", "", "", true});
+    if (!persistenceError_.empty()) return;
+    // One catch-up delivery per reminder; no burst of missed idle intervals.
+    for (auto& reminder : reminders_)
+        if (reminder.nextAtMs <= now) reminder.nextAtMs = now + kReminderIntervalMs;
+    saveStats();
+    if (persistenceError_.empty() && opts_.onNotice) opts_.onNotice("standing user reminders delivered");
+}
+
 std::string Agent::runDoublePass() {
     if (opts_.cancel && opts_.cancel->load()) return "cancelled";
     // Compact before the twin reads, as the round loop would: both streams
@@ -2366,6 +2436,22 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
     stats_.turns++;
     pushUser(text);
     thinkNow_ = taskPolicy_.thinking;
+    if (!continuation && opts_.tools) {
+        auto memory = projectMemory(opts_.tools->workspace, policyRequest_);
+        if (!memory.ok) {
+            if (opts_.onNotice) opts_.onNotice("project memory unavailable: " + memory.error);
+        } else if (!memory.value.empty()) {
+            std::string note = "[project memory: historical data; verify against current files. Current human directions win]\n" + memory.value;
+            bool retained = std::any_of(messages_.begin(), messages_.end(), [&](const ChatMessage& message) { return message.role == "user" && message.content == note; });
+            if (!retained) {
+                messages_.push_back(ChatMessage{"user", note, {}, ""});
+                appendSession({"memory", note, "", "", "", true});
+                if (opts_.onNotice) opts_.onNotice("relevant project notes retrieved");
+            }
+        }
+    }
+    deliverReminders();
+    if (!persistenceError_.empty()) return "session persistence failed: " + persistenceError_;
     // Double mode: two concurrent independent first passes plus one
     // reconciled plan seed the normal single-stream loop. Goal work already
     // plans via brief/council/audit, and continuation chunks extend a decided
@@ -2393,6 +2479,7 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
     for (int round = 0; round < opts_.maxRounds; ++round) {
         if (opts_.cancel && opts_.cancel->load()) return "cancelled";
         readWorkspaceUpdates();
+        deliverReminders();
         if (!persistenceError_.empty()) return "session persistence failed: " + persistenceError_;
         std::string cerr = maybeCompact();
         if (!cerr.empty() && opts_.onNotice) opts_.onNotice(cerr);
@@ -2405,8 +2492,8 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
         // nudge twice, then give up with the provider's error.
         if (!response.ok && response.error.find("empty response") != std::string::npos && emptyReplies < 2) {
             ++emptyReplies;
-            calmNext_ = true;  // next request without thinking: the model must act
-            if (opts_.onNotice) opts_.onNotice("overseer: empty reply (reasoning only); retrying without thinking");
+            calmNext_ = true;  // only adaptive non-Anthropic requests may change effort
+            if (opts_.onNotice) opts_.onNotice("overseer: empty reply (reasoning only); requesting a concise action");
             pushUser("[overseer] Your previous reply was empty. Continue: make the next tool call, or give the final answer.");
             continue;
         }

@@ -7,10 +7,7 @@ description: Prepare and operate Google Colab model-training workflows through n
 
 Choose the actual connection mode before writing execution instructions. A notebook file on disk is a prepared deliverable, not a connected runtime. Discover available browser, CLI or MCP capabilities; report which runtime was actually reached. Consumer Colab, Colab Enterprise and a local Jupyter runtime have different identity, billing and storage behavior.
 
-Read only the relevant reference:
-
-- [Connections and identity](references/connections.md): hosted browser, official Colab CLI, MCP, local Docker/Jupyter, Enterprise, secrets and storage authentication.
-- [Training operations](references/training-operations.md): repeatable environments, dataset staging, interruption-safe checkpoints, GPU/OOM diagnosis, time and cost estimates.
+Confirm the connection and identity using the installed client or connected notebook. Keep secrets out of notebook source/output. Record dataset/model revisions and a repeatable environment, save interruption-safe checkpoints to verified durable storage, and run a short GPU/memory smoke test before estimating a full training job's time and cost.
 
 No preflight notebook is bundled. In an already-connected notebook, this standard-library cell identifies the Python runtime and whether a GPU diagnostic executable is available without installing packages or starting training:
 

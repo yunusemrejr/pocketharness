@@ -75,7 +75,8 @@ The offline JSON diagnostic shows native policy and available workflow guides.
 Bundled recipes cover the native, scripting, web and ML stacks, checkpointed
 validation/delivery, media production and shared hosting. Design guidance preserves
 project identity and repairs specific generic patterns. See [execution and workflow
-contracts](docs/execution-workflows.md) and [measured benchmarks](docs/benchmarks-0.12.0.md).
+contracts](docs/execution-workflows.md), [native YunusPi essentials and retrieval measurements](docs/native-essentials.md)
+and [measured execution benchmarks](docs/benchmarks-0.12.0.md).
 
 Tagged releases publish a checked Linux binary with bundled skills and checksums.
 The archive installer preserves your configuration, sessions and personal skills.
@@ -108,7 +109,7 @@ export OPENROUTER_API_KEY=...     # also enables the Span/Jev judges
 ```
 
 Slash commands: `/models` (assign main · fast · fallback · review · subagent, fuzzy
-search over the catalog) `/model` `/goal` `/queue` `/thinking` `/double` `/compact` `/undo`
+search over the catalog) `/model` `/goal` `/queue` `/thinking` `/double` `/compact` `/reminder` `/undo`
 `/skills` `/session` `/sessions` `/resume` `/brain` `/catalog` `/security` `/help` `/quit`. Keys: Enter submits, Ctrl-J/Alt-Enter newline,
 Up/Down history, Esc pauses work, Ctrl-C cancels (idle empty prompt quits), Ctrl-D quits.
 Paste is bracketed (multi-line paste never submits early); the pinned bottom
@@ -198,9 +199,11 @@ Weak and strong models get the same standards, enforced by the harness:
 4. **Watchmaker.** The same call failing three times gets a "change
    approach" note; long turns get a convergence check; identical batches stop.
    Model quirks are absorbed instead of ending the turn: a reasoning-only
-   (empty) reply is retried without thinking; a reply cut off at the output
-   cap doubles the budget (up to a quarter of the window) and asks for the
-   work in smaller pieces.
+   (empty) reply is retried with a concise action request; only adaptive
+   non-Anthropic requests may disable thinking. Explicit thinking and Anthropic
+   cache settings remain stable. A reply cut off at the output cap doubles the
+   default budget (up to a quarter of the window), respects an explicit
+   `--max-tokens` ceiling and asks for the work in smaller pieces.
 5. **Stop gate.** When the model answers without tools, Span reads the turn:
    asking permission, announcing work without doing it, dropped
    requirements, premature completion → a short `[overseer]` nudge and the
@@ -348,8 +351,9 @@ pocket kit lint [PATH...]   one rule engine: security (secrets, injection, weak 
                             every write and on the changed files before a turn ends: agents never have to ask for it.
 pocket kit slop FILE...     placeholders, stubs, conflict markers, AI-tell prose
 pocket kit find QUERY       ranked code search (BM25 over chunks, no index)
-pocket kit sym NAME|.       definitions (outline with ".") — LSP-lite
+pocket kit sym [NAME|.]     declarations (no argument = outline; lexical, not an AST)
 pocket kit refs NAME        whole-word references
+pocket kit memory QUERY     source-attributed project knowledge from Markdown notes
 pocket kit probe            OS, CPU, memory, disk, GPU, toolchain
 pocket kit ports [PORT]     listening TCP sockets with owning pid + command
 pocket kit wait PORT|URL    block until a server answers (instead of sleep)
@@ -714,16 +718,41 @@ Project instructions come from the nearest `POCKET.md` (preferred) or
 `AGENTS.md` walking up from the workspace. The frozen prompt also carries
 the wisdom doctrine and an **awareness block** captured at session start:
 host (OS, CPU, memory, disk, GPU, toolchain), date, git state, the
-project's verify command, the guardrails actually enforced, and
-`.pocket/memory.md` (durable project notes the model appends to).
+project's verify command and the guardrails actually enforced.
 Briefs, skill hints and overseer notes arrive as ordinary appended
 messages, visible in the transcript, never spliced into the prefix.
 `~/.config/pocketharness/wisdom.md` (`## ` sections) replaces the built-in
 wisdom book.
 
+Durable project knowledge lives in `.pocket/memory.md` and `.pocket/notes/*.md`,
+edited through the existing file tools. New tasks retrieve up to three relevant
+whole sections with file/line provenance and two distinct matching task terms.
+Retrieval reads at most 16 files, 32 KiB per file and 128 KiB total, and adds at
+most 1,800 bytes of evidence. Unrelated notes stay out of context. Identical
+evidence is reused while retained; changed notes are read again. Notes are
+historical data to verify against current sources. Credential-shaped content and
+symlinks are skipped/refused; incomplete coverage is reported. `kit memory QUERY`
+allows a single matching term and up to 6,000 bytes for explicit inspection.
+
+`/reminder TEXT` registers a session-local standing instruction (up to eight,
+4,000 bytes each). It enters history immediately without starting a model call,
+then repeats every five minutes at the next active model boundary. Independent
+schedules survive resume and compaction; a long idle period produces one catch-up
+delivery. `/reminder list` and `/reminder clear` inspect or stop repetition.
+Reminders never wake completed work or consume pending image attachments.
+
+Native code discovery honors Git ignores with NUL-delimited filenames; projects
+without Git use a bounded C++ filesystem walk. It excludes hidden, generated,
+credential and binary files, refuses symlink traversal and reports partial scans.
+Limits are 4,096 attempted files, 1 MiB per file, 32 MiB total and 40,000 search
+chunks. Rejected content consumes the same read budget; oversized files are
+skipped before reading.
+BM25 retains query-term counts rather than the corpus vocabulary. No index,
+embedding model or background process is maintained.
+
 ## Skills
 
-The intentionally flexible layer. 165 skills ship with the repo (UI/UX,
+The intentionally flexible layer. Markdown guides ship with the repo (UI/UX,
 motion, SVG, audio, video, research, ML, security, systems, web, ...)
 and `make install` places them in the bundled layer. A skill is just:
 

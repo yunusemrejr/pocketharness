@@ -11,7 +11,7 @@ For native WAV analysis use `pocket kit audio input.wav`; it measures sample pea
 
 Use `ffprobe` for probing and FFmpeg filters (`astats`, `ebur128`, `loudnorm`, `showspectrumpic`) for bounded measurements and spectrum images; use FFmpeg directly for WAV extraction or measured two-pass normalization. Pass the interval explicitly with `-ss`/`-t`: default to a bounded sample rather than scanning a whole long program. For long programs and custom effects, run FFmpeg as a background job.
 
-Read [signal pipeline](references/signal-pipeline.md) for sample-rate conversion, filters, channel handling, clipping, PCM and SoX usage. Read [loudness and alignment](references/loudness-alignment.md) for measured normalization, synchronization, delay, drift and verification. Check installed encoder and filter support rather than assuming a particular FFmpeg build includes optional libraries.
+Keep resampling and filtering before final gain/limiting; verify channel mappings and PCM scale explicitly. Measure integrated loudness separately from peak/RMS. Align sources using observed timestamps or known transients, then check both initial offset and end-of-program drift. Check installed encoder and filter support rather than assuming a particular FFmpeg build includes optional libraries.
 
 Bound every output. `apad` without `pad_dur`/`whole_dur`, `aevalsrc`/`anullsrc`/`sine` without `d=`, and `-stream_loop -1` produce endless streams that fill the disk. Pad with `apad=whole_dur=D` or follow `apad` with `atrim=0:D`, or pass `-t D`. Never "simplify" a closing trim away.
 

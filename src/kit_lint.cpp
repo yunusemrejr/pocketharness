@@ -544,6 +544,8 @@ std::vector<std::string> scanOne(const std::string& path, const std::string& con
 
 }  // namespace
 
+bool containsCredentials(const std::string& content) { return credentialMaterial(content); }
+
 std::vector<std::string> lintScan(const std::string& path, const std::string& content, char minSev) {
     DryIndex dry;
     return scanOne(path, content, minSev, dry);

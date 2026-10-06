@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+- Port YunusPi's native essentials: session-local `/reminder` instructions with
+  independent five-minute schedules, resume/compaction persistence, bounded
+  catch-up and no idle wakeups; task-selective, source-attributed Markdown
+  project-memory retrieval without inference or frozen-prefix changes.
+- Fix code discovery for unversioned projects, unusual Git filenames, symlink
+  parents and ignored/credential files. Enable the documented bare `kit sym`
+  outline, nested declaration qualifiers and indented methods, sanitize previews
+  and report scan/result bounds. Charge rejected binary/credential reads to the
+  same I/O budget, and reuse parsed lines within code searches.
+- Reduce BM25 memory/CPU work by storing query-term counts rather than all corpus
+  tokens and vocabulary, preserving scores and ranking.
+- Preserve explicit thinking and Anthropic adaptive cache settings during
+  empty-response recovery, and honor explicit `--max-tokens` ceilings during
+  output-limit retries.
+- Make bundled guides self-contained and replace instructions for unavailable
+  helpers. Release smoke checks validate the portable workflow guide shipped
+  by this bundle.
+- Keep sandbox denial-test fixtures outside the implicitly granted `/tmp` root,
+  including when building/testing in a temporary checkout.
+
 ## 0.13.4
 
 Fixes from a long goal session (a narrated CPU explainer video) that exposed

@@ -5,11 +5,16 @@
 #pragma once
 
 #include <string>
+#include "common.h"
 
 namespace pocket {
 
 const std::string& wisdomDoctrine();
 // The most relevant book sections for a request, within maxBytes.
 std::string wisdomFor(const std::string& request, size_t maxBytes);
+// Select up to three whole Markdown sections from project-owned notes. No
+// provider, vector DB, writes or frozen-prefix changes; sources remain explicit.
+Result<std::string> projectMemory(const std::string& workspace, const std::string& query,
+                                  size_t maxBytes = 1800, size_t minTerms = 2);
 
 }  // namespace pocket

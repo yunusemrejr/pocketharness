@@ -9,7 +9,7 @@ description: Three.js / WebGL 3D for the web — scene setup, lighting and color
 
 Check the installed revision and renderer backend before copying examples. Use a single owned animation loop; convert elapsed milliseconds to seconds for motion. Resize the drawing buffer and camera aspect together and call `camera.updateProjectionMatrix()`. Choose pixel ratio from a measured quality/performance budget: DPR 2 costs four times the pixels of DPR 1, but 2 is not a correctness limit. Set a consistent world scale and keep the perspective near plane positive. Push near outward and far inward where composition permits; no fixed ratio guarantees freedom from z-fighting. [Renderer](https://threejs.org/docs/pages/WebGLRenderer.html), [camera](https://threejs.org/docs/pages/PerspectiveCamera.html).
 
-For clip blending, root motion, camera calculations, animated instancing and teardown, use [threejs-animation-engineering](../threejs-animation-engineering/SKILL.md).
+For camera/path timing and orientation use [procedural animation math](../procedural-animation-math/SKILL.md). Verify clip blending, root motion and animated instancing in the project's actual Three.js pipeline; the lifecycle checks below apply to their shared resources too.
 
 ## Voxel and low-poly art
 

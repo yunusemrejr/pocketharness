@@ -144,6 +144,7 @@ struct AgentOpts {
     // (transport retries, fast->main escalation, fallback, recovery). Each
     // layer is clamped to what remains. 0 = unlimited (tests).
     long requestBudgetMs = 1800000;
+    std::function<int64_t()> reminderClock = wallNowMs;  // persisted reminders; injectable for tests
 };
 
 // Default /double deadline: generous for legitimate analyses (bounded to a
@@ -217,6 +218,12 @@ class Agent {
     bool goalPaused() const { return goalStatus_ == GoalStatus::Paused; }
     std::string pauseGoal();
     std::string clearGoal();
+    // Idle UI commands: register a standing instruction without starting work.
+    // Delivered in history immediately, then every five minutes at active
+    // model boundaries. Reminders never wake an idle/completed task.
+    std::string addReminder(const std::string& text);
+    std::string clearReminders();
+    const std::vector<SessionMeta::Reminder>& reminders() const { return reminders_; }
     // Called only at completed-turn boundaries. The UI callback must read
     // synchronized queue state and must not access this Agent concurrently.
     void setGoalYield(std::function<bool()> fn) { goalYield_ = std::move(fn); }
@@ -296,6 +303,7 @@ class Agent {
                         bool side = false);
     void appendSession(const SessionEvent& ev);
     void saveStats();
+    void deliverReminders();
     void readWorkspaceUpdates();
     // Load the frozen prefix from the session sidecar, or freeze it now.
     // Empty sessionId (unit tests) skips persistence but still builds once.
@@ -324,6 +332,7 @@ class Agent {
     long compactAttemptTokens_ = -1;
     int64_t compactRetryAfterMs_ = 0;
     std::string originalRequest_, latestRequest_;
+    std::vector<SessionMeta::Reminder> reminders_;
     bool turnMadeProgress_ = false;
     std::deque<size_t> goalObservations_;  // bounded fingerprints; never a completion verdict
     long outputBoost_ = 1;  // doubled when replies hit the output cap (session-wide)

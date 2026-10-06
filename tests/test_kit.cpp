@@ -10,6 +10,7 @@
 #include "../src/kit.h"
 #include "../src/kit_lint.h"
 #include "../src/kit_ops.h"
+#include "../src/process.h"
 
 using namespace pocket;
 using namespace pocket::test;
@@ -101,6 +102,15 @@ struct KitScratch {
     std::string path = makeTempDir("pocket-kit");
     ~KitScratch() { if (!path.empty()) rmRf(path); }
 };
+struct KitWorkingDirectory {
+    std::string previous;
+    explicit KitWorkingDirectory(const std::string& path) {
+        char* current = getcwd(nullptr, 0);
+        if (current) { previous = current; free(current); }
+        if (chdir(path.c_str()) != 0) previous.clear();
+    }
+    ~KitWorkingDirectory() { if (!previous.empty() && chdir(previous.c_str()) != 0) std::abort(); }
+};
 struct LoopbackListener {
     int fd = -1, client = -1;
     unsigned port = 0;
@@ -158,6 +168,74 @@ std::vector<double> easingSamples(const std::string& css) {
     return values;
 }
 }  // namespace
+
+TEST(kit_Code_Discovery_Handles_Unversioned_Projects_And_Outline) {
+    KitScratch scratch;
+    KitWorkingDirectory cwd(scratch.path);
+    CHECK(!cwd.previous.empty());
+    CHECK(atomicWriteFile("source.cpp", "struct NativeWidget {\n    int iffy() {\n        return 1;\n    }\n};\n").ok);
+    CHECK(atomicWriteFile("mod.ts", "export async function collectItems() {\n}\n").ok);
+    CHECK(ensureDir("node_modules").ok);
+    CHECK(atomicWriteFile("node_modules/ignored.cpp", "struct IgnoredWidget {\n};\n").ok);
+    auto outline = kitCall({"sym"});
+    CHECK_EQ(outline.code, 0);
+    CHECK(outline.out.find("NativeWidget") != std::string::npos && outline.out.find("collectItems") != std::string::npos);
+    CHECK(outline.out.find("iffy") != std::string::npos && outline.out.find("IgnoredWidget") == std::string::npos);
+    CHECK(kitCall({"find", "NativeWidget"}).out.find("source.cpp:1") != std::string::npos);
+    CHECK_EQ(kitCall({"find", "   "}).code, 1);
+    CHECK_EQ(kitCall({"refs", ""}).code, 1);
+    return "";
+}
+
+TEST(kit_Code_Discovery_Handles_Git_Filenames_And_Excludes_Leaks) {
+    KitScratch scratch;
+    KitWorkingDirectory cwd(scratch.path);
+    CHECK(!cwd.previous.empty());
+    SpawnOpts git;
+    git.exe = "git";
+    git.argv = {"git", "init", "--quiet"};
+    CHECK(spawn(git).exitCode == 0);
+    std::string name = " odd name\ntrace.cpp ";
+    CHECK(atomicWriteFile(name, "int uniqueTrace() {\n    return 0;\n}\n").ok);
+    CHECK(ensureDir("src").ok && ensureDir("outside").ok);
+    CHECK(atomicWriteFile("src/a.cpp", "struct SafeBeforeReplacement {\n};\n").ok);
+    CHECK(atomicWriteFile("outside/a.cpp", "struct LeakedThroughParent {\n};\n").ok);
+    CHECK(atomicWriteFile(".env", "HiddenMarker=authentication\n").ok);
+    CHECK(atomicWriteFile("private.md", "CredentialMarker sk-or-" + std::string(32, 'x')).ok);
+    CHECK(atomicWriteFile(".gitignore", "outside/\nsrc-original/\n").ok);
+    git.argv = {"git", "add", "--", name, "src/a.cpp", "private.md", ".env"};
+    CHECK(spawn(git).exitCode == 0);
+    CHECK(rename("src", "src-original") == 0);
+    CHECK(symlink("outside", "src") == 0);
+    auto search = kitCall({"find", "uniqueTrace"});
+    CHECK_EQ(search.code, 0);
+    CHECK(search.out.find("odd name\\ntrace.cpp") != std::string::npos);
+    auto outline = kitCall({"sym", "."});
+    // Directory links must not allow either an external root or ignored evidence
+    // to be treated as discovered source files.
+    CHECK(outline.out.find("LeakedThroughParent") == std::string::npos);
+    CHECK(kitCall({"find", "CredentialMarker HiddenMarker"}).out.find("Marker=") == std::string::npos);
+    CHECK(kitCall({"memory", "authentication"}).out.find("no matching project notes") != std::string::npos);
+    return "";
+}
+
+TEST(kit_Code_Discovery_Charges_Excluded_Content_To_Read_Budget) {
+    KitScratch scratch;
+    KitWorkingDirectory cwd(scratch.path);
+    CHECK(!cwd.previous.empty());
+    // Binary content can use a source extension. Rejected reads must still
+    // consume the I/O budget, with a diagnostic instead of a complete claim.
+    std::string binary(1u << 20, '\0');
+    for (int i = 0; i < 32; ++i)
+        CHECK(atomicWriteFile("a" + std::to_string(i) + ".cpp", binary).ok);
+    CHECK(atomicWriteFile("z.cpp", "struct BeyondReadBudget {\n};\n").ok);
+    auto result = kitCall({"sym"});
+    CHECK_EQ(result.code, 0);
+    CHECK(result.out.find("BeyondReadBudget") == std::string::npos);
+    CHECK(result.err.find("scan incomplete") != std::string::npos);
+    CHECK(result.err.find("32 nonregular") != std::string::npos);
+    return "";
+}
 
 TEST(kit_Spring_Analytic_Response_And_Bounds) {
     double ms = 0;

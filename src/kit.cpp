@@ -9,6 +9,7 @@
 #include "kit_video.h"
 
 #include <sys/statvfs.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -24,6 +25,8 @@
 #include "common.h"
 #include "json.h"
 #include "process.h"
+#include "sandbox.h"
+#include "wisdom.h"
 
 namespace pocket {
 
@@ -704,24 +707,73 @@ struct CodeFile {
     std::string path, text;
 };
 
+bool skipCodePath(const std::string& path) {
+    for (const auto& component : std::filesystem::path(path)) {
+        std::string name = toLower(component.string());
+        if (name.empty() || name == ".." || name[0] == '.' || name == "node_modules" || name == "build" ||
+            name == "dist" || name == "vendor" || name == "target" || name == "__pycache__" ||
+            name == "credentials" || name == "id_rsa" || name == "id_ed25519") return true;
+    }
+    std::string ext = toLower(std::filesystem::path(path).extension().string());
+    for (const char* skip : {".o", ".d", ".a", ".so", ".pyc", ".png", ".jpg", ".gif", ".webp", ".mp4", ".wav", ".pdf", ".zip", ".gz", ".gguf", ".pem", ".key", ".p12", ".pfx"})
+        if (ext == skip) return true;
+    return false;
+}
+
+std::string codePathLabel(const std::string& path) {
+    for (unsigned char c : path) if (c < 32 || c == 127) return json::stringify(path);
+    return path;
+}
+
 std::vector<CodeFile> codeFiles(const std::string& root) {
     std::vector<CodeFile> out;
-    SpawnResult g = run({"git", "-C", root, "ls-files", "-co", "--exclude-standard"}, 10000, 16 << 20);
-    std::vector<std::string> paths;
-    if (g.ok && g.exitCode == 0) paths = splitLines(g.out);
-    else {
-        SpawnResult f = run({"find", root, "-type", "f", "-not", "-path", "*/.*", "-not", "-path", "*/node_modules/*",
-                             "-not", "-path", "*/build/*", "-not", "-path", "*/dist/*"}, 10000, 16 << 20);
-        for (auto& p : splitLines(f.out)) paths.push_back(p.substr(std::min(p.size(), root.size() + 1)));
+    auto auth = authorityInit(root, {}, {}, false);
+    if (!auth.ok) { fprintf(stderr, "code scan unavailable: %s\n", sanitizeTerminal(auth.error).c_str()); return out; }
+    struct Close { Authority& auth; ~Close() { authorityClose(auth); } } close{auth.value};
+    SpawnResult g = run({"git", "-C", auth.value.workspace, "ls-files", "-coz", "--exclude-standard", "--", "."}, 2000, 2 << 20);
+    std::set<std::string> paths;
+    bool partial = g.truncated;
+    if (g.ok && g.exitCode == 0) {
+        for (size_t p = 0; p < g.out.size();) {
+            size_t end = g.out.find('\0', p);
+            if (end == std::string::npos) { partial = true; break; }
+            std::string path = g.out.substr(p, end - p);
+            if (!path.empty() && !skipCodePath(path)) paths.insert(std::move(path));
+            p = end + 1;
+            if (paths.size() >= 20000) { partial = true; break; }
+        }
+    } else {
+        std::error_code error;
+        std::filesystem::recursive_directory_iterator it(auth.value.workspace, error), end;
+        size_t visited = 0;
+        while (!error && it != end && visited++ < 20000) {
+            std::string path = it->path().lexically_relative(auth.value.workspace).generic_string();
+            auto status = it->symlink_status(error);
+            if (error) break;
+            if (skipCodePath(path) || std::filesystem::is_symlink(status)) it.disable_recursion_pending();
+            else if (std::filesystem::is_regular_file(status)) paths.insert(std::move(path));
+            it.increment(error);
+        }
+        partial = error || it != end;
     }
-    size_t total = 0;
+    size_t total = 0, attempted = 0, skipped = 0;
     for (const auto& p : paths) {
-        if (p.empty() || out.size() >= 20000 || total > (256u << 20)) break;
-        auto t = readFileBounded(root + "/" + p, 1 << 20);
-        if (!t.ok || t.value.find('\0') != std::string::npos) continue;  // binary or huge
-        total += t.value.size();
+        if (attempted >= 4096 || total >= (32u << 20)) { partial = true; break; }
+        ++attempted;
+        struct stat status{};
+        if (lstat((auth.value.workspace + "/" + p).c_str(), &status) != 0 || !S_ISREG(status.st_mode)) { ++skipped; continue; }
+        size_t limit = std::min<size_t>(1u << 20, (32u << 20) - total);
+        if (status.st_size < 0 || (uintmax_t)status.st_size > limit) { partial = true; ++skipped; continue; }
+        auto t = boxRead(auth.value, p, limit, true);
+        // An unsuccessful bounded read can still consume its whole allowance.
+        total += t.ok ? t.value.size() : limit;
+        if (!t.ok) { partial = true; ++skipped; continue; }
+        if (t.value.find('\0') != std::string::npos || containsCredentials(t.value)) { ++skipped; continue; }
         out.push_back({p, std::move(t.value)});
     }
+    if (partial || skipped)
+        fprintf(stderr, "code coverage: %zu text files; %zu nonregular, unreadable, binary or credential files skipped%s\n",
+                out.size(), skipped, partial ? "; scan incomplete (bounds or access)" : "");
     return out;
 }
 
@@ -731,9 +783,13 @@ std::string declName(const std::string& line) {
                                "function ", "trait ", "impl ", "module ", "namespace ", "const ", "let ", "var ",
                                "macro_rules! ", "#define ", "union "};
     std::string t = trim(line);
-    for (const char* pre : {"export ", "pub ", "public ", "private ", "protected ", "static ", "async ",
-                            "default ", "abstract ", "final ", "inline ", "virtual ", "extern "})
-        while (startsWith(t, pre)) t = trim(t.substr(strlen(pre)));
+    for (;;) {
+        bool removed = false;
+        for (const char* pre : {"export ", "pub ", "public ", "private ", "protected ", "static ", "async ",
+                               "default ", "abstract ", "final ", "inline ", "virtual ", "extern "})
+            if (startsWith(t, pre)) { t = trim(t.substr(strlen(pre))); removed = true; break; }
+        if (!removed) break;
+    }
     for (const char* k : kw)
         if (startsWith(t, k)) {
             std::string rest = trim(t.substr(strlen(k)));
@@ -749,10 +805,11 @@ std::string declName(const std::string& line) {
             return n;
         }
     // C/C++/Java-style definition: "type name(args) {" at column 0.
-    if (!line.empty() && !isspace((unsigned char)line[0]) && line.find('(') != std::string::npos &&
+    if (!line.empty() && line.find('(') != std::string::npos &&
         (endsWith(trim(line), "{") || endsWith(trim(line), ")")) && line.find(';') == std::string::npos &&
-        line.find('=') == std::string::npos && !startsWith(t, "if") && !startsWith(t, "for") &&
-        !startsWith(t, "while") && !startsWith(t, "return") && !startsWith(t, "#")) {
+        line.find('=') == std::string::npos && !startsWith(t, "//") && !startsWith(t, "#")) {
+        for (const char* control : {"if", "for", "while", "switch", "catch", "return"})
+            if (startsWith(t, std::string(control) + "(") || startsWith(t, std::string(control) + " ")) return "";
         size_t paren = line.find('(');
         size_t e = paren;
         while (e > 0 && isspace((unsigned char)line[e - 1])) --e;
@@ -766,30 +823,35 @@ std::string declName(const std::string& line) {
 }
 
 int kitFind(const std::vector<std::string>& a) {
-    if (a.empty()) return fail("usage: kit find QUERY  (ranked code chunks)");
+    std::string query = join(a, " ");
+    if (query.size() > 4000 || words(query).empty()) return fail("usage: kit find QUERY (1..4000 bytes of searchable terms)");
     auto files = codeFiles(".");
     std::vector<std::string> docs;
+    std::vector<std::vector<std::string>> fileLines;
     std::vector<std::pair<size_t, int>> where;  // file index, first line
     for (size_t f = 0; f < files.size(); ++f) {
-        auto lines = splitLines(files[f].text);
+        if (docs.size() >= 40000) break;
+        fileLines.push_back(splitLines(files[f].text));
+        const auto& lines = fileLines.back();
         for (size_t i = 0; i < lines.size(); i += 30) {
+            if (docs.size() >= 40000) { fprintf(stderr, "code search incomplete: 40000 chunk limit\n"); break; }
             std::string chunk = files[f].path + " " + files[f].path + "\n";
             for (size_t k = i; k < std::min(lines.size(), i + 40); ++k) chunk += lines[k] + "\n";
             docs.push_back(std::move(chunk));
             where.push_back({f, (int)i + 1});
         }
     }
-    std::vector<double> sc = bm25(docs, join(a, " "));
+    std::vector<double> sc = bm25(docs, query);
     std::vector<size_t> order;
     for (size_t i = 0; i < sc.size(); ++i)
         if (sc[i] > 0) order.push_back(i);
     std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return sc[x] > sc[y]; });
     std::set<std::string> shown;
+    std::vector<std::string> q = words(query);
     for (size_t r = 0; r < order.size() && shown.size() < 12; ++r) {
         auto [f, line] = where[order[r]];
-        auto lines = splitLines(files[f].text);
+        const auto& lines = fileLines[f];
         // Show the best-matching line of the chunk as the preview.
-        std::vector<std::string> q = words(join(a, " "));
         int best = line;
         size_t bestHits = 0;
         for (int k = line; k < line + 40 && k <= (int)lines.size(); ++k) {
@@ -799,17 +861,18 @@ int kitFind(const std::vector<std::string>& a) {
             if (hits > bestHits) bestHits = hits, best = k;
         }
         if (!shown.insert(files[f].path + ":" + std::to_string(best)).second) continue;
-        printf("%s:%d  (%.1f)  %s\n", files[f].path.c_str(), best, sc[order[r]],
-               trim(lines[(size_t)best - 1]).substr(0, 140).c_str());
+        printf("%s:%d  (%.1f)  %s\n", codePathLabel(files[f].path).c_str(), best, sc[order[r]],
+               sanitizeTerminal(trim(lines[(size_t)best - 1]).substr(0, 140)).c_str());
     }
     if (order.empty()) printf("no matches in %zu files\n", files.size());
     return 0;
 }
 
 int kitSym(const std::vector<std::string>& a, bool refs) {
-    if (a.empty()) return fail(refs ? "usage: kit refs NAME" : "usage: kit sym [NAME]  (definitions; no NAME = outline)");
+    if (a.size() > 1 || (refs && a.empty())) return fail(refs ? "usage: kit refs NAME" : "usage: kit sym [NAME]  (definitions; no NAME = outline)");
+    std::string want = a.empty() ? "." : a[0];
+    if (want.empty() || want.size() > 256) return fail("symbol must contain 1..256 bytes");
     auto files = codeFiles(".");
-    std::string want = a[0];
     int n = 0;
     for (const auto& f : files) {
         int ln = 0;
@@ -822,7 +885,7 @@ int kitSym(const std::vector<std::string>& a, bool refs) {
                     size_t e = p + want.size();
                     bool r = e >= line.size() || !(isalnum((unsigned char)line[e]) || line[e] == '_');
                     if (l && r) {
-                        printf("%s:%d: %s\n", f.path.c_str(), ln, trim(line).substr(0, 160).c_str()), ++n;
+                        printf("%s:%d: %s\n", codePathLabel(f.path).c_str(), ln, sanitizeTerminal(trim(line).substr(0, 160)).c_str()), ++n;
                         break;
                     }
                 }
@@ -832,10 +895,11 @@ int kitSym(const std::vector<std::string>& a, bool refs) {
             if (d.empty()) continue;
             std::string base = d.substr(d.rfind(':') == std::string::npos ? 0 : d.rfind(':') + 1);
             if (want == "." || base == want || d == want || fuzzyScore(want, base) >= 0.95)
-                printf("%s:%d: %s\n", f.path.c_str(), ln, trim(line).substr(0, 160).c_str()), ++n;
+                printf("%s:%d: %s\n", codePathLabel(f.path).c_str(), ln, sanitizeTerminal(trim(line).substr(0, 160)).c_str()), ++n;
         }
+        if (n >= 200) { printf("result limit: at most 200 matches shown\n"); break; }
     }
-    if (!n) printf("no %s for %s in %zu files\n", refs ? "references" : "definitions", want.c_str(), files.size());
+    if (!n) printf("no %s for %s in %zu files\n", refs ? "references" : "definitions", sanitizeTerminal(want).c_str(), files.size());
     return 0;
 }
 
@@ -868,8 +932,9 @@ int kitMain(int argc, char** argv) {
         "  lint [PATH...]         security, perf, DRY, backend/coding patterns, UI slop + a11y, SVG hygiene, stubs (runs automatically on every write)\n"
         "  quality FILE           native checks + targeted Jev review (--semantic, --intent TEXT); advisory findings\n"
         "  find QUERY             ranked code search (BM25 over chunks; no index to maintain)\n"
-        "  sym NAME|.             definitions of NAME (\".\" = outline of every declaration)\n"
+        "  sym [NAME|.]           definitions of NAME (no NAME = outline of declarations)\n"
         "  refs NAME              whole-word references to NAME\n"
+        "  memory QUERY           relevant project notes from .pocket/memory.md and .pocket/notes/*.md\n"
         "  ports [PORT]           listening TCP sockets with owning pid + command\n"
         "  wait PORT|URL [SEC]    block until a server accepts (instead of sleep)\n"
         "  net URL                HTTP timing (dns/connect/tls/ttfb), redirects, headers\n"
@@ -916,6 +981,14 @@ int kitMain(int argc, char** argv) {
     if (sub == "find") return kitFind(a);
     if (sub == "sym") return kitSym(a, false);
     if (sub == "refs") return kitSym(a, true);
+    if (sub == "memory") {
+        std::string query = join(a, " ");
+        if (words(query).empty() || query.size() > 4000) return fail("usage: kit memory QUERY (at most 4000 bytes)");
+        auto memory = projectMemory(".", query, 6000, 1);
+        if (!memory.ok) return fail(memory.error);
+        printf("%s", memory.value.empty() ? "no matching project notes\n" : sanitizeTerminal(memory.value).c_str());
+        return 0;
+    }
     if (sub == "ports") return kitPorts(a);
     if (sub == "wait") return kitWait(a);
     if (sub == "net") return kitNet(a);

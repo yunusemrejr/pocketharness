@@ -62,9 +62,16 @@ bench: tests/benchmark_agent
 tests/benchmark_agent: tests/benchmark_agent.cpp $(TEST_LIB)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(TEST_LIB) $(LDLIBS)
 
+bench-retrieval: tests/benchmark_retrieval
+	./tests/benchmark_retrieval --baseline
+	./tests/benchmark_retrieval --optimized
+
+tests/benchmark_retrieval: tests/benchmark_retrieval.cpp $(TEST_LIB)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(TEST_LIB) $(LDLIBS)
+
 clean:
-	rm -f $(OBJ) $(BIN) $(TEST_OBJ) $(TEST_BIN) tests/benchmark_agent tests/benchmark_agent.d $(OBJ:.o=.d) $(TEST_OBJ:.o=.d)
+	rm -f $(OBJ) $(BIN) $(TEST_OBJ) $(TEST_BIN) tests/benchmark_agent tests/benchmark_agent.d tests/benchmark_retrieval tests/benchmark_retrieval.d $(OBJ:.o=.d) $(TEST_OBJ:.o=.d)
 
 -include $(OBJ:.o=.d) $(TEST_OBJ:.o=.d)
 
-.PHONY: all test sanitize install clean check-workflows package bench
+.PHONY: all test sanitize install clean check-workflows package bench bench-retrieval

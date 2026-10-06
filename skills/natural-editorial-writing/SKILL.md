@@ -14,7 +14,6 @@ Use for reports, product copy, explanations, outreach drafts and editing. Preser
 - Match voice to the user’s examples and context.
 - Edit for clarity, accuracy and rhythm rather than mechanical word bans.
 
-Read [patterns and examples](references/patterns.md) only for the relevant writing problem. Inspect the user's examples, existing document and authoritative sources before choosing voice, structure or claims. User instructions take precedence; writing a draft does not authorize sending or publishing it.
 
 ## Evidence and completion
 

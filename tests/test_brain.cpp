@@ -41,6 +41,76 @@ TEST(brain_Bm25_Prefers_Rare_Matching_Terms) {
     return "";
 }
 
+TEST(brain_Bm25_Preserves_Scores_And_Query_Bounds) {
+    auto scores = bm25({"alpha alpha beta", "beta", "", "gamma alpha"}, "alpha alpha absent beta");
+    const double avg = 1.5;
+    auto contribution = [&](double frequency, double length, double df) {
+        return std::log((4 - df + 0.5) / (df + 0.5) + 1) * frequency * 2.2 /
+               (frequency + 1.2 * (0.25 + 0.75 * length / avg));
+    };
+    CHECK(std::abs(scores[0] - (contribution(2, 3, 2) + contribution(1, 3, 2))) < 1e-12);
+    CHECK(std::abs(scores[1] - contribution(1, 1, 2)) < 1e-12);
+    CHECK_EQ(scores[2], 0.0);
+    CHECK(std::abs(scores[3] - contribution(1, 2, 2)) < 1e-12);
+    CHECK_EQ(bm25({"alpha", "beta"}, " "), std::vector<double>({0, 0}));
+    CHECK(bm25({}, "alpha").empty());
+    std::string largeQuery;
+    for (int i = 0; i < 5000; ++i) largeQuery += "missing" + std::to_string(i) + " ";
+    CHECK_EQ(bm25(std::vector<std::string>(100, "small document"), largeQuery), std::vector<double>(100, 0));
+    return "";
+}
+
+TEST(wisdom_Project_Memory_Is_Relevant_Attributed_Bounded_And_Current) {
+    std::string workspace = makeTempDir("pocket-memory");
+    struct Cleanup { std::string path; ~Cleanup() { rmRf(path); } } cleanup{workspace};
+    CHECK(ensureDir(workspace + "/.pocket/notes").ok);
+    std::string path = workspace + "/.pocket/memory.md";
+    CHECK(atomicWriteFile(path, "# API migration\nAuthentication migration must preserve mobile clients.\n\n# Artwork\nUse the supplied illustration.\n").ok);
+    auto memory = projectMemory(workspace, "fix authentication migration");
+    CHECK(memory.ok && memory.value.find(".pocket/memory.md:1") != std::string::npos);
+    CHECK(memory.value.find("preserve mobile clients") != std::string::npos);
+    CHECK(memory.value.find("Artwork") == std::string::npos);
+    CHECK(projectMemory(workspace, "continue").value.empty());
+    CHECK(projectMemory(workspace, "authentication authentication").value.empty());
+    CHECK(projectMemory(workspace, "weather forecast").value.empty());
+    CHECK(projectMemory(workspace, "authentication migration", 10).value.empty());
+    CHECK(atomicWriteFile(path, "# API migration\nAuthentication migration now supports documented v2 responses.\n").ok);
+    auto changed = projectMemory(workspace, "authentication migration");
+    CHECK(changed.value.find("documented v2") != std::string::npos && changed.value.find("mobile clients") == std::string::npos);
+    CHECK(atomicWriteFile(workspace + "/.pocket/notes/private.md", "authentication migration key: sk-or-" + std::string(32, 'x')).ok);
+    CHECK(projectMemory(workspace, "authentication migration").value.find("sk-or-") == std::string::npos);
+    CHECK(atomicWriteFile(path, std::string(32769, 'a')).ok);
+    CHECK(!projectMemory(workspace, "authentication migration").ok);
+    return "";
+}
+
+TEST(oversee_Project_Memory_Contents_Stay_Out_Of_Frozen_Awareness) {
+    std::string workspace = makeTempDir("pocket-awareness-memory");
+    struct Cleanup { std::string path; ~Cleanup() { rmRf(path); } } cleanup{workspace};
+    CHECK(ensureDir(workspace + "/.pocket").ok);
+    CHECK(atomicWriteFile(workspace + "/.pocket/memory.md", "UNRELATED_PRIVATE_NOTE sk-or-" + std::string(32, 'x')).ok);
+    std::string awareness = awarenessBlock(workspace, defaultConfig(), false, false, false, 100);
+    CHECK(awareness.find("UNRELATED_PRIVATE_NOTE") == std::string::npos && awareness.find("sk-or-") == std::string::npos);
+    CHECK(awareness.find("pocket kit memory QUERY") != std::string::npos);
+    return "";
+}
+
+TEST(wisdom_Project_Memory_Rejects_Links_And_Excess_Files_And_Keeps_Fences) {
+    std::string workspace = makeTempDir("pocket-memory-bounds");
+    struct Cleanup { std::string path; ~Cleanup() { rmRf(path); } } cleanup{workspace};
+    CHECK(ensureDir(workspace + "/.pocket/notes").ok);
+    CHECK(atomicWriteFile(workspace + "/outside.md", "authentication migration evidence").ok);
+    CHECK(symlink("../outside.md", (workspace + "/.pocket/memory.md").c_str()) == 0);
+    CHECK(!projectMemory(workspace, "authentication migration").ok);
+    CHECK(unlink((workspace + "/.pocket/memory.md").c_str()) == 0);
+    CHECK(atomicWriteFile(workspace + "/.pocket/memory.md", "# Authentication migration\n```sh\n# Keep example intact\n~~~\n# Another example comment\n```\nPreserve this whole section.\n").ok);
+    auto memory = projectMemory(workspace, "authentication migration");
+    CHECK(memory.ok && memory.value.find("Preserve this whole section") != std::string::npos);
+    for (int i = 0; i < 16; ++i) CHECK(atomicWriteFile(workspace + "/.pocket/notes/" + std::to_string(i) + ".md", "note").ok);
+    CHECK(!projectMemory(workspace, "authentication migration").ok);
+    return "";
+}
+
 TEST(brain_Stop_Classifier_Separates_Done_Announce_Permission) {
     CHECK(classifyStop("All tests pass and the build is clean.").kind == StopKind::Done);
     CHECK(classifyStop("Now let me run the test suite to check.").kind == StopKind::Announce);
@@ -318,7 +388,7 @@ TEST(agent_Recovers_From_Empty_Reasoning_Only_Replies) {
     Agent a(opts);
     std::string err = a.runTurn("go");
     if (!err.empty()) return "runTurn: " + err + " after " + std::to_string(n);
-    CHECK(n == 3 && levels[0] == "high" && levels[1] == "off" && levels[2] == "off");
+    CHECK(n == 3 && levels[0] == "high" && levels[1] == "high" && levels[2] == "high");
     CHECK(validateHistory(a.messages()).empty());
     return "";
 }
@@ -339,6 +409,47 @@ TEST(agent_Output_Cap_Raises_Budget_And_Retries) {
     CHECK(a.runTurn("write a big file").empty());
     CHECK(budgets.size() == 2 && budgets[1] == budgets[0] * 2);
     CHECK(validateHistory(a.messages()).empty());
+    return "";
+}
+
+TEST(agent_Empty_Reply_Recovery_Preserves_Anthropic_Adaptive_Cache_Settings) {
+    for (const auto& protocol : {"anthropic", "openai"}) {
+        AgentOpts options;
+        options.model = resolveModel(defaultConfig(), "glm").value;
+        options.model.provider.protocol = protocol;
+        options.thinking = "adaptive";
+        std::vector<std::string> levels;
+        options.request = [&](const ChatRequest& request, const ChatCallbacks&) {
+            levels.push_back(request.thinking);
+            if (levels.size() == 1) return Result<ChatResponse>::Err("empty response from provider");
+            ChatResponse response;
+            response.text = "42";
+            return Result<ChatResponse>::Ok(response);
+        };
+        Agent agent(options);
+        CHECK(agent.runTurn("What is 6 times 7?").empty());
+        CHECK_EQ(levels.size(), (size_t)2);
+        if (std::string(protocol) == "anthropic") CHECK_EQ(levels, std::vector<std::string>({"high", "high"}));
+        else CHECK_EQ(levels[1], std::string("off"));
+    }
+    return "";
+}
+
+TEST(agent_Output_Cap_Recovery_Respects_Explicit_Max_Tokens) {
+    AgentOpts options;
+    options.model = resolveModel(defaultConfig(), "glm").value;
+    options.maxTokens = 512;
+    std::vector<long> budgets;
+    options.request = [&](const ChatRequest& request, const ChatCallbacks&) {
+        budgets.push_back(request.maxTokens);
+        if (budgets.size() == 1) return Result<ChatResponse>::Err("provider output limit reached");
+        ChatResponse response;
+        response.text = "Done in bounded pieces.";
+        return Result<ChatResponse>::Ok(response);
+    };
+    Agent agent(options);
+    CHECK(agent.runTurn("Write a small file").empty());
+    CHECK_EQ(budgets, std::vector<long>({512, 512}));
     return "";
 }
 

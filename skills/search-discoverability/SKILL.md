@@ -14,7 +14,6 @@ Use for indexable websites, metadata audits and content discovery. Ranking and c
 - Make titles, headings, descriptions and structured data describe the actual page.
 - Validate representative pages and measure indexed coverage and useful visits over time.
 
-Read [patterns and examples](references/patterns.md) for the relevant implementation mode; do not load unrelated modes. Inspect the actual runtime, project conventions and constraints before choosing syntax, dependencies or deployment steps. User instructions take precedence; this skill adds no authority to change external systems.
 
 ## Evidence and completion
 

@@ -33,7 +33,7 @@ import json,sys
 report=json.load(open(sys.argv[1]))
 assert report['planning_brief'] and report['ui']
 assert 'shared-hosting-deployment' in report['skills']
-assert 'php-application-engineering' in report['skills']
+assert 'project-workflows' in report['skills']
 PYTHON
 "$installed" kit sfx "$root/installed.wav" chime --duration .1
 "$installed" kit audio "$root/installed.wav"

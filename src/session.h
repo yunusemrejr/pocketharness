@@ -12,7 +12,7 @@
 namespace pocket {
 
 struct SessionEvent {
-    std::string type;  // user|assistant|tool_call|tool_result|system|compact|image|outcome
+    std::string type;  // user|assistant|tool_call|tool_result|system|compact|image|outcome|reminder|memory
     std::string text;
     std::string toolId;
     std::string toolName;
@@ -127,7 +127,12 @@ struct SessionMeta {
     std::string originalRequest, latestRequest;  // bounded verbatim constraints retained across summaries
     bool doubleEnabled = false;  // /double: two-stream first pass + reconcile
     long doubles = 0;  // twin first-pass executions (launched streams, any outcome)
+    struct Reminder { std::string text; int64_t nextAtMs = 0; };
+    std::vector<Reminder> reminders;  // human /reminder instructions, independent schedules
 };
+inline constexpr size_t kMaxReminders = 8;
+inline constexpr size_t kMaxReminderBytes = 4000;
+inline constexpr int64_t kReminderIntervalMs = 5 * 60 * 1000;
 Result<SessionMeta> sessionLoadMeta(const std::string& id);  // missing => Ok(empty)
 VoidResult sessionSaveMeta(const std::string& id, const SessionMeta& m);
 

@@ -1,0 +1,27 @@
+{
+  "fixture": "4096 synthetic code chunks, three query terms; five samples per separate process",
+  "results": [
+    {
+      "documents": 4096,
+      "input_bytes": 7620083,
+      "max_ms": 336.778543,
+      "median_ms": 288.834505,
+      "method": "previous",
+      "peak_rss_kib": 49664,
+      "samples": 5,
+      "score_hash": "8aa49dbd0ccdadef"
+    },
+    {
+      "documents": 4096,
+      "input_bytes": 7620083,
+      "max_ms": 59.259215,
+      "median_ms": 58.276608,
+      "method": "query_counts",
+      "peak_rss_kib": 15108,
+      "samples": 5,
+      "score_hash": "8aa49dbd0ccdadef"
+    }
+  ],
+  "speedup": 4.9562683023692795,
+  "rss_reduction_percent": 69.57957474226804
+}

@@ -14,7 +14,6 @@ Use for SLM training and integrations where memory, latency or cost limits domin
 - Choose retrieval, fine-tuning or distillation based on observed errors.
 - Evaluate on unseen realistic cases and document fallback behavior.
 
-Read [patterns and examples](references/patterns.md) for the relevant implementation mode; do not load unrelated modes. Inspect the actual runtime, project conventions and constraints before choosing syntax, dependencies or deployment steps. User instructions take precedence; this skill adds no authority to change external systems.
 
 ## Evidence and completion
 

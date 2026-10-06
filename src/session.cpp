@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cmath>
 
 #include "config.h"
 
@@ -43,6 +44,12 @@ bool validId(const std::string& id) {
               (c >= 'A' && c <= 'Z')))
             return false;
     return true;
+}
+
+bool validReminder(const SessionMeta::Reminder& reminder) {
+    return !trim(reminder.text).empty() && reminder.text.size() <= kMaxReminderBytes &&
+           reminder.text.find('\0') == std::string::npos && reminder.nextAtMs >= 0 &&
+           reminder.nextAtMs <= 8640000000000000LL;
 }
 
 bool regularFd(int fd) {
@@ -519,6 +526,18 @@ Result<SessionMeta> sessionLoadMeta(const std::string& id) {
     m.latestRequest = v.value.at("latest_request").asStr();
     m.doubleEnabled = v.value.at("double_enabled").asBool(false);
     m.doubles = v.value.at("doubles").asInt(0);
+    const auto& reminders = v.value.at("reminders");
+    if (!reminders.isNull() && !reminders.isArr())
+        return Result<SessionMeta>::Err("invalid reminder checkpoint");
+    if (reminders.size() > kMaxReminders) return Result<SessionMeta>::Err("too many reminders in checkpoint");
+    for (const auto& item : reminders.asArr()) {
+        SessionMeta::Reminder reminder{item.at("text").asStr(), item.at("next_at_ms").asInt(-1)};
+        const auto& next = item.at("next_at_ms");
+        if (!item.isObj() || !item.at("text").isStr() || !next.isNum() ||
+            next.asNum() != (double)reminder.nextAtMs || !validReminder(reminder))
+            return Result<SessionMeta>::Err("invalid reminder checkpoint");
+        m.reminders.push_back(std::move(reminder));
+    }
     for (const auto& [role, model] : v.value.at("roles").asObj())
         if (model.isStr()) m.roles[role] = model.asStr();
     return Result<SessionMeta>::Ok(m);
@@ -526,6 +545,9 @@ Result<SessionMeta> sessionLoadMeta(const std::string& id) {
 
 VoidResult sessionSaveMeta(const std::string& id, const SessionMeta& m) {
     if (!validId(id)) return VoidResult::Err("bad session id");
+    if (m.reminders.size() > kMaxReminders) return VoidResult::Err("too many reminders");
+    for (const auto& reminder : m.reminders)
+        if (!validReminder(reminder)) return VoidResult::Err("invalid reminder checkpoint");
     auto r = ensureDir(sessionDir(), 0700);
     if (!r.ok) return r;
     json::Object o;
@@ -566,6 +588,10 @@ VoidResult sessionSaveMeta(const std::string& id, const SessionMeta& m) {
     o["latest_request"] = m.latestRequest;
     o["double_enabled"] = json::Value(m.doubleEnabled);
     o["doubles"] = json::Value(m.doubles);
+    json::Array reminders;
+    for (const auto& reminder : m.reminders)
+        reminders.push_back(json::Object{{"text", reminder.text}, {"next_at_ms", reminder.nextAtMs}});
+    o["reminders"] = std::move(reminders);
     json::Object roles;
     for (const auto& [role, model] : m.roles) roles[role] = model;
     o["roles"] = json::Value(std::move(roles));

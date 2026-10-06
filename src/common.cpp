@@ -245,6 +245,12 @@ int64_t nowMs() {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+int64_t wallNowMs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 std::string randHex(size_t bytes) {
     static const char* hexd = "0123456789abcdef";
     std::string out;

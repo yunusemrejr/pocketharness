@@ -380,8 +380,8 @@ struct Resolved {
 
 // Validate + relativize a model path against the given roots.
 bool resolveModelPath(const std::vector<std::string>& roots, const std::string& raw,
-                      Resolved& out, std::string& err) {
-    std::string p = trim(raw);
+                      Resolved& out, std::string& err, bool literal = false) {
+    std::string p = literal ? raw : trim(raw);
     if (p.empty()) {
         err = "empty path";
         return false;
@@ -390,7 +390,7 @@ bool resolveModelPath(const std::vector<std::string>& roots, const std::string& 
         err = "NUL byte in path";
         return false;
     }
-    p = expandHome(p);
+    if (!literal) p = expandHome(p);
     if (!p.empty() && p[0] == '/') {
         out.absolute = true;
         std::string rel;
@@ -459,7 +459,7 @@ Result<std::string> readAllFd(int fd, size_t maxBytes) {
 
 }  // namespace
 
-Result<int> boxOpenRead(const Authority& a, const std::string& path) {
+Result<int> boxOpenRead(const Authority& a, const std::string& path, bool noSymlinks) {
     if (a.unsafe) {
         std::string p = expandHome(path);
         if (p.empty() || p[0] != '/') p = a.workspace + "/" + p;
@@ -471,17 +471,17 @@ Result<int> boxOpenRead(const Authority& a, const std::string& path) {
     }
     Resolved rs;
     std::string err;
-    if (!resolveModelPath(a.readRoots, path, rs, err))
+    if (!resolveModelPath(a.readRoots, path, rs, err, noSymlinks))
         return Result<int>::Err("read denied: " + err);
     int rootfd = a.readFds[(size_t)rs.rootIdx];
-    int dirfd = openParentChain(rootfd, rs.comps, false, false, err);
+    int dirfd = openParentChain(rootfd, rs.comps, false, noSymlinks, err);
     if (dirfd < 0) return Result<int>::Err("read denied: " + err);
     const std::string& leaf = rs.comps.back();
     int fd;
     if (leaf == ".") {
         fd = dirfd;  // reading a directory itself: fail cleanly below
     } else {
-        fd = openComp(dirfd, leaf.c_str(), O_RDONLY | O_NONBLOCK, 0, false, false);
+        fd = openComp(dirfd, leaf.c_str(), O_RDONLY | O_NONBLOCK, 0, false, noSymlinks);
         if (fd < 0) {
             err = "cannot open '" + leaf + "': " + strerror(errno);
             close(dirfd);
@@ -498,8 +498,8 @@ Result<int> boxOpenRead(const Authority& a, const std::string& path) {
     return Result<int>::Ok(fd);
 }
 
-Result<std::string> boxRead(const Authority& a, const std::string& path, size_t maxBytes) {
-    auto fd = boxOpenRead(a, path);
+Result<std::string> boxRead(const Authority& a, const std::string& path, size_t maxBytes, bool noSymlinks) {
+    auto fd = boxOpenRead(a, path, noSymlinks);
     if (!fd.ok) return Result<std::string>::Err(fd.error);
     auto data = readAllFd(fd.value, maxBytes);
     close(fd.value);

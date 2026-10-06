@@ -95,28 +95,38 @@ std::vector<size_t> fuzzyRank(const std::vector<std::string>& labels, std::strin
 }
 
 std::vector<double> bm25(const std::vector<std::string>& docs, std::string_view query) {
-    std::vector<std::vector<std::string>> toks;
-    std::map<std::string, int> df;
+    std::vector<double> out(docs.size(), 0);
+    auto queryWords = words(query);
+    std::set<std::string> unique(queryWords.begin(), queryWords.end());
+    if (docs.empty() || unique.empty()) return out;
+    // Only query terms contribute to BM25. Retaining every corpus token and
+    // constructing a full vocabulary used far more memory than the search.
+    std::map<std::string, size_t> terms;
+    for (const auto& term : unique) terms.emplace(term, terms.size());
+    std::vector<size_t> df(terms.size(), 0), lengths(docs.size(), 0);
+    std::vector<std::vector<std::pair<size_t, size_t>>> frequencies(docs.size());
     double avg = 0;
-    for (const auto& d : docs) {
-        toks.push_back(words(d));
-        avg += (double)toks.back().size();
-        for (const auto& w : std::set<std::string>(toks.back().begin(), toks.back().end())) ++df[w];
+    for (size_t i = 0; i < docs.size(); ++i) {
+        auto tokens = words(docs[i]);
+        lengths[i] = tokens.size();
+        avg += (double)lengths[i];
+        std::map<size_t, size_t> counts;
+        for (const auto& word : tokens) {
+            auto found = terms.find(word);
+            if (found != terms.end()) ++counts[found->second];
+        }
+        for (const auto& [q, count] : counts) {
+            ++df[q];
+            frequencies[i].push_back({q, count});
+        }
     }
     double n = (double)docs.size();
-    avg = n > 0 ? std::max(1.0, avg / n) : 1;
-    std::vector<double> out(docs.size(), 0);
-    std::vector<std::string> qs = words(query);
-    std::set<std::string> uq(qs.begin(), qs.end());
+    avg = std::max(1.0, avg / n);
     for (size_t i = 0; i < docs.size(); ++i) {
-        std::map<std::string, int> tf;
-        for (const auto& w : toks[i]) ++tf[w];
-        double len = (double)toks[i].size();
-        for (const auto& q : uq) {
-            auto it = tf.find(q);
-            if (it == tf.end()) continue;
-            double idf = std::log((n - df[q] + 0.5) / (df[q] + 0.5) + 1);
-            double f = it->second;
+        double len = (double)lengths[i];
+        for (const auto& [q, count] : frequencies[i]) {
+            double idf = std::log((n - (double)df[q] + 0.5) / ((double)df[q] + 0.5) + 1);
+            double f = (double)count;
             out[i] += idf * f * 2.2 / (f + 1.2 * (0.25 + 0.75 * len / avg));
         }
     }

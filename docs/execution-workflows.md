@@ -26,6 +26,13 @@ stop hooks. Local observers address repeated failure or stalled progress with
 bounded calls; Jev/Span retain ambiguity, output-quality and goal-audit duties.
 Goals still need deliverables, passing completion hooks and audit evidence.
 
+Native essentials from YunusPi also include durable `/reminder` schedules and
+task-selective project knowledge in `.pocket/memory.md`/`.pocket/notes/*.md`.
+They append bounded evidence/instructions to history, preserve the frozen prefix
+and explicit model/thinking settings, and perform no helper inference. Reminder
+timers are checked only during active work; project notes are editable files,
+with current human directions taking priority over historical content.
+
 Generated plans are advisory. Explicit human requirements and return/edge-case
 behavior remain authoritative during execution, council review and goal audit.
 A generated acceptance suggestion cannot replace a user requirement; optional

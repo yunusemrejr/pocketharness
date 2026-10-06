@@ -81,6 +81,8 @@ std::string homeDir();
 
 // Milliseconds since monotonic epoch.
 int64_t nowMs();
+// Unix milliseconds for persisted schedules (monotonic timestamps cannot resume).
+int64_t wallNowMs();
 
 // Random hex string (from /dev/urandom, fallback to rand()).
 std::string randHex(size_t bytes);

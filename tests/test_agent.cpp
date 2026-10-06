@@ -15,6 +15,178 @@
 using namespace pocket;
 using namespace pocket::test;
 
+TEST(agent_Reminders_Are_Independent_Durable_And_Do_Not_Start_Idle_Work) {
+    auto id = sessionCreate();
+    CHECK(id.ok);
+    int64_t clock = 1000;
+    int requests = 0;
+    std::string lastInput;
+    AgentOpts options;
+    options.model = resolveModel(defaultConfig(), "glm").value;
+    options.sessionId = id.value;
+    options.reminderClock = [&] { return clock; };
+    options.request = [&](const ChatRequest& request, const ChatCallbacks&) {
+        ++requests;
+        lastInput = request.messages.back().content;
+        ChatResponse response;
+        response.text = "Finished.";
+        return Result<ChatResponse>::Ok(response);
+    };
+    Agent agent(options);
+    std::string prefix = agent.systemPrompt(), tag = agent.sessionTag();
+    CHECK(agent.addReminder("Preserve API compatibility.").empty());
+    CHECK(agent.addReminder("Preserve API compatibility.").empty());
+    CHECK_EQ(agent.reminders().size(), (size_t)1);
+    clock = 3000;
+    CHECK(agent.addReminder("Keep labels in Turkish.").empty());
+    CHECK_EQ(requests, 0);
+    CHECK_EQ(agent.systemPrompt(), prefix);
+    CHECK_EQ(agent.sessionTag(), tag);
+    CHECK(agent.runTurn("Hello").empty());
+    CHECK_EQ(lastInput, std::string("Hello"));
+    clock = 301000;
+    CHECK(agent.runTurn("Proceed").empty());
+    CHECK(lastInput.find("Preserve API compatibility") != std::string::npos);
+    CHECK(lastInput.find("Turkish") == std::string::npos);
+    CHECK_EQ(agent.reminders()[0].nextAtMs, 601000LL);
+    CHECK_EQ(agent.reminders()[1].nextAtMs, 303000LL);
+    clock = 10000000;  // a long idle period never creates model calls
+    Agent restored(options);
+    CHECK(restored.restore(id.value).ok);
+    CHECK_EQ(requests, 2);
+    CHECK(restored.runTurn("Continue after idle").empty());
+    CHECK_EQ(requests, 3);
+    CHECK(lastInput.find("API compatibility") != std::string::npos && lastInput.find("Turkish") != std::string::npos);
+    CHECK_EQ(restored.reminders()[0].nextAtMs, clock + kReminderIntervalMs);
+    CHECK(restored.clearReminders().empty() && restored.reminders().empty());
+    Agent cleared(options);
+    CHECK(cleared.restore(id.value).ok && cleared.reminders().empty());
+    CHECK_EQ(requests, 3);
+    CHECK_EQ(cleared.systemPrompt(), prefix);
+    return "";
+}
+
+TEST(agent_Reminders_Repeat_Between_Tool_Rounds_And_Respect_Cancellation) {
+    std::string workspace = makeTempDir("pocket-active-reminders");
+    struct Cleanup { std::string path; ~Cleanup() { rmRf(path); } } cleanup{workspace};
+    auto auth = authorityInit(workspace, {}, {}, false);
+    CHECK(auth.ok);
+    struct Close { Authority& auth; ~Close() { authorityClose(auth); } } close{auth.value};
+    CHECK(atomicWriteFile(workspace + "/evidence", "actual evidence").ok);
+    Config config = defaultConfig();
+    ToolEnv env;
+    env.workspace = workspace;
+    env.auth = &auth.value;
+    env.cfg = &config;
+    std::atomic<bool> cancelled{false};
+    int64_t clock = 1000;
+    int requests = 0;
+    bool delivered = false;
+    AgentOpts options;
+    options.model = resolveModel(config, "glm").value;
+    options.tools = &env;
+    options.cancel = &cancelled;
+    options.reminderClock = [&] { return clock; };
+    options.request = [&](const ChatRequest& request, const ChatCallbacks&) {
+        ChatResponse response;
+        if (++requests == 1) {
+            clock += kReminderIntervalMs;
+            response.calls = {{"read", "read", "{\"path\":\"evidence\"}"}};
+        } else {
+            delivered = request.messages.back().content.find("Keep exact measurements.") != std::string::npos;
+            response.text = "Verified.";
+        }
+        return Result<ChatResponse>::Ok(response);
+    };
+    Agent agent(options);
+    CHECK(agent.addReminder("Keep exact measurements.").empty());
+    CHECK(agent.runTurn("Inspect evidence").empty());
+    CHECK(delivered && requests == 2 && validateHistory(agent.messages()).empty());
+    cancelled = true;
+    clock += kReminderIntervalMs;
+    size_t messages = agent.messageCount();
+    CHECK_EQ(agent.runTurn("Cancelled request"), std::string("cancelled"));
+    CHECK_EQ(agent.messageCount(), messages);
+    CHECK_EQ(requests, 2);
+    return "";
+}
+
+TEST(agent_Reminders_Keep_Pending_Images_And_Survive_Compaction) {
+    std::string workspace = makeTempDir("pocket-reminder-images");
+    struct Cleanup { std::string path; ~Cleanup() { rmRf(path); } } cleanup{workspace};
+    auto id = sessionCreate();
+    CHECK(id.ok);
+    ToolEnv env;
+    env.workspace = workspace;
+    env.sessionTmp = workspace + "/tmp";
+    CHECK(ensureDir(env.sessionTmp).ok);
+    CHECK(atomicWriteFile(workspace + "/image.png", std::string("\x89PNG\r\n\x1a\nPAYLOAD", 15)).ok);
+    AgentOpts options;
+    options.model = resolveModel(defaultConfig(), "glm").value;
+    options.tools = &env;
+    options.sessionId = id.value;
+    bool summarySawReminder = false;
+    options.request = [&](const ChatRequest& request, const ChatCallbacks&) {
+        ChatResponse response;
+        if (!request.stream) {
+            summarySawReminder = request.messages.front().content.find("Retain all units exactly.") != std::string::npos;
+            response.text = "Earlier turns inspected the project.";
+        } else response.text = "Done.";
+        return Result<ChatResponse>::Ok(response);
+    };
+    Agent agent(options);
+    CHECK(agent.attachImage(workspace + "/image.png").empty());
+    CHECK(agent.addReminder("Retain all units exactly.").empty());
+    CHECK_EQ(agent.pendingImages(), (size_t)1);
+    Agent resumed(options);
+    CHECK(resumed.restore(id.value).ok);
+    CHECK_EQ(resumed.pendingImages(), (size_t)1);
+    CHECK(resumed.messages().front().images.empty());
+    for (int i = 0; i < 12; ++i) CHECK(resumed.runTurn("Inspect item " + std::to_string(i)).empty());
+    CHECK(resumed.compactNow().empty());
+    CHECK(summarySawReminder);
+    CHECK(resumed.messages().front().content.find("[Standing user reminder]\nRetain all units exactly.") != std::string::npos);
+    Agent compacted(options);
+    CHECK(compacted.restore(id.value).ok && compacted.reminders().size() == 1);
+    CHECK(compacted.messages().front().content.find("Retain all units exactly.") != std::string::npos);
+    CHECK(compacted.addReminder(std::string(kMaxReminderBytes + 1, 'a')).size() > 0);
+    return "";
+}
+
+TEST(agent_Project_Memory_Appends_Once_While_Retained_And_Refreshes_Changes) {
+    std::string workspace = makeTempDir("pocket-agent-memory");
+    struct Cleanup { std::string path; ~Cleanup() { rmRf(path); } } cleanup{workspace};
+    CHECK(ensureDir(workspace + "/.pocket").ok);
+    CHECK(atomicWriteFile(workspace + "/.pocket/memory.md", "# Authentication migration\nPreserve mobile authentication migration compatibility.\n").ok);
+    ToolEnv env;
+    env.workspace = workspace;
+    AgentOpts options;
+    options.model = resolveModel(defaultConfig(), "glm").value;
+    options.tools = &env;
+    int requests = 0;
+    options.request = [&](const ChatRequest&, const ChatCallbacks&) {
+        ++requests;
+        ChatResponse response;
+        response.text = "Done.";
+        return Result<ChatResponse>::Ok(response);
+    };
+    Agent agent(options);
+    std::string prefix = agent.systemPrompt();
+    auto count = [&] {
+        return std::count_if(agent.messages().begin(), agent.messages().end(), [](const ChatMessage& message) { return startsWith(message.content, "[project memory:"); });
+    };
+    CHECK(agent.runTurn("Inspect authentication migration").empty());
+    CHECK_EQ(count(), 1);
+    CHECK(agent.runTurn("Inspect authentication migration again").empty());
+    CHECK_EQ(count(), 1);
+    CHECK(atomicWriteFile(workspace + "/.pocket/memory.md", "# Authentication migration\nNew authentication migration requires v2 responses.\n").ok);
+    CHECK(agent.runTurn("Inspect authentication migration").empty());
+    CHECK_EQ(count(), 2);
+    CHECK_EQ(requests, 3);
+    CHECK_EQ(agent.systemPrompt(), prefix);
+    return "";
+}
+
 TEST(agent_System_Prompt_Deterministic) {
     std::string ws = makeTempDir("pocket-ap");
     CHECK(!ws.empty());

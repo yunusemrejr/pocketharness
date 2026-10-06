@@ -55,8 +55,9 @@ std::vector<std::string> discoverRuntimeRoots(const char* path, const std::strin
                                               const std::string& workspace = "");
 
 // Contained file operations for the native tools.
-Result<int> boxOpenRead(const Authority& a, const std::string& path);  // owned fd, regular files only
-Result<std::string> boxRead(const Authority& a, const std::string& path, size_t maxBytes);
+// noSymlinks also treats discovered filenames literally (no trimming/~ expansion).
+Result<int> boxOpenRead(const Authority& a, const std::string& path, bool noSymlinks = false);  // owned fd, regular files only
+Result<std::string> boxRead(const Authority& a, const std::string& path, size_t maxBytes, bool noSymlinks = false);
 // Atomic write (tmp + rename). Creates parent dirs inside the owning root.
 // Preserves the owner-execute bit when overwriting an executable file.
 // With changed, an identical authorized regular file is left untouched; the

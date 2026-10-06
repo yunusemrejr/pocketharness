@@ -2227,6 +2227,7 @@ bool runCommand(TuiOpts& opts, Agent& agent, const std::string& input) {
             "  /thinking [level] adaptive/auto/off/…/high/xhigh/max\n"
             "  /double [on|off]  twin first-pass analyses (2× mode), reconciled into one plan\n"
             "  /compact          summarize older context now\n"
+            "  /reminder [text]  standing instruction every 5 min of active work; list|clear\n"
             "  /skills [query]   list or search Markdown skills\n"
             "  /session          show session info and token usage\n"
             "  /security         show sandbox + authority state\n"
@@ -2437,6 +2438,20 @@ bool runCommand(TuiOpts& opts, Agent& agent, const std::string& input) {
         if (!f.empty() && validThinking(f)) setLevel(f);
         else if (pr.index >= 0) setLevel(kLevels[(size_t)pr.index]);
         else say("usage: /thinking adaptive|auto|off|none|minimal|low|medium|high|xhigh|max\n");
+        return true;
+    }
+    if (cmd == "reminder") {
+        if (args == "clear") {
+            auto error = agent.clearReminders();
+            say(error.empty() ? "reminders cleared\n" : "error: " + error + "\n");
+        } else if (args.empty() || args == "list") {
+            if (agent.reminders().empty()) say("no reminders; /reminder TEXT adds a standing instruction\n");
+            for (size_t i = 0; i < agent.reminders().size(); ++i)
+                say(std::to_string(i + 1) + ") " + agent.reminders()[i].text + "\n");
+        } else {
+            auto error = agent.addReminder(args);
+            say(error.empty() ? "reminder saved; repeats every 5 min during active work\n" : "error: " + error + "\n");
+        }
         return true;
     }
     if (cmd == "double") {

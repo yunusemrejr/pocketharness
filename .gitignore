@@ -6,6 +6,7 @@ tests/*.o
 tests/*.d
 tests/run_tests
 tests/benchmark_agent
+tests/benchmark_retrieval
 __pycache__/
 
 # Optional capability example outputs

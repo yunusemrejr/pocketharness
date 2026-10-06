@@ -29,5 +29,7 @@ json::Value qualityState(const std::string& path, const std::string& content,
                          const std::string& before, const std::string& intent);
 std::string qualityAdvice(const std::map<std::string, double>& answers);
 int kitQuality(const std::vector<std::string>& args);
+// Shared credential screen for automatic project-memory/code retrieval.
+bool containsCredentials(const std::string& content);
 
 }  // namespace pocket

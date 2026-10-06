@@ -14,7 +14,6 @@ Use for regression, classification, clustering and feature-based prediction. Fav
 - Compare baseline models and tune only inside training/validation.
 - Check calibration, subgroup behavior and deployment drift.
 
-Read [patterns and examples](references/patterns.md) for the relevant implementation mode; do not load unrelated modes. Inspect the actual runtime, project conventions and constraints before choosing syntax, dependencies or deployment steps. User instructions take precedence; this skill adds no authority to change external systems.
 
 ## Evidence and completion
 

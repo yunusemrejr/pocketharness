@@ -13,6 +13,32 @@
 using namespace pocket;
 using namespace pocket::test;
 
+TEST(session_Reminders_Persist_And_Reject_Malformed_State_Without_Overwriting) {
+    auto id = sessionCreate();
+    CHECK(id.ok);
+    SessionMeta meta;
+    meta.systemPrompt = "fixed prefix";
+    meta.reminders = {{"Keep the API stable.\nTest its edge cases.", 1791289500000LL}, {"Keep labels in Turkish.", 0}};
+    CHECK(sessionSaveMeta(id.value, meta).ok);
+    auto loaded = sessionLoadMeta(id.value);
+    CHECK(loaded.ok && loaded.value.reminders.size() == 2);
+    CHECK_EQ(loaded.value.reminders[0].text, meta.reminders[0].text);
+    CHECK_EQ(loaded.value.reminders[0].nextAtMs, meta.reminders[0].nextAtMs);
+    std::string path = sessionDir() + "/" + id.value + ".meta.json";
+    auto before = readFileBounded(path, 1 << 20);
+    CHECK(before.ok);
+    meta.reminders[0].text = std::string(kMaxReminderBytes + 1, 'x');
+    CHECK(!sessionSaveMeta(id.value, meta).ok);
+    CHECK_EQ(readFileBounded(path, 1 << 20).value, before.value);
+    for (const auto& invalid : {"{}", "[{\"text\":\"ok\",\"next_at_ms\":-1}]", "[{\"text\":\"ok\",\"next_at_ms\":1.5}]", "[{\"text\":\"\",\"next_at_ms\":0}]", "[{\"text\":\"ok\",\"next_at_ms\":\"tomorrow\"}]"}) {
+        CHECK(atomicWriteFile(path, std::string("{\"reminders\":") + invalid + "}", 0600).ok);
+        CHECK(!sessionLoadMeta(id.value).ok);
+    }
+    CHECK(atomicWriteFile(path, "{}", 0600).ok);
+    CHECK(sessionLoadMeta(id.value).ok && sessionLoadMeta(id.value).value.reminders.empty());
+    return "";
+}
+
 TEST(session_Append_Load_Crash_Safe) {
     std::string home = makeTempDir("pocket-sess");
     CHECK(!home.empty());
