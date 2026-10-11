@@ -16,12 +16,17 @@
 #include <unistd.h>
 
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <thread>
 
 namespace pocket {
 
 namespace {
+template <typename F> struct ScopeExit {
+    F action;
+    ~ScopeExit() noexcept { action(); }
+};
 // Process groups this session started that may still hold members (a tool's
 // backgrounded server outlives its call). Lock-free slots: the fatal-signal
 // path reads them.
@@ -360,6 +365,27 @@ SpawnResult spawn(const SpawnOpts& opts) {
     int status = 0;
     bool reaped = false;
     int64_t reapedAt = -1;
+    const int exceptions = std::uncaught_exceptions();
+    ScopeExit cleanup{[&] {
+        // UI/provider callbacks may throw. Never let unwinding leak pipes,
+        // leave SIGPIPE blocked, or abandon an un-reaped writer. A normal
+        // detached background group remains owned by the session as before.
+        if (!reaped || std::uncaught_exceptions() > exceptions) {
+            kill(-pid, SIGKILL);
+            if (!reaped) {
+                kill(pid, SIGKILL);
+                pid_t waited;
+                do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+            }
+            untrackGroup(pid);
+        }
+        for (int fd : {pin[1], exitFd, pout[0], perr[0]}) if (fd >= 0) close(fd);
+        if (!sigismember(&pending, SIGPIPE)) {
+            struct timespec zero{};
+            while (sigtimedwait(&pipeSet, nullptr, &zero) >= 0) {}
+        }
+        pthread_sigmask(SIG_SETMASK, &oldMask, nullptr);
+    }};
 
     const int64_t diskStart = (opts.diskBudgetBytes || opts.diskReserveBytes) ? diskAvail(opts.diskGuardPath) : -1;
     int64_t nextDiskCheck = start;
@@ -475,15 +501,6 @@ SpawnResult spawn(const SpawnOpts& opts) {
             break;
         }
     }
-    if (pin[1] >= 0) close(pin[1]);
-    if (exitFd >= 0) close(exitFd);
-    if (pout[0] >= 0) close(pout[0]);
-    if (perr[0] >= 0) close(perr[0]);
-    if (!sigismember(&pending, SIGPIPE)) {
-        struct timespec zero{};
-        while (sigtimedwait(&pipeSet, nullptr, &zero) >= 0) {}
-    }
-    pthread_sigmask(SIG_SETMASK, &oldMask, nullptr);
     // A group whose members all exited is done; one with a live background
     // member stays tracked so session exit can stop it.
     if (reaped && !groupAlive(pid)) untrackGroup(pid);

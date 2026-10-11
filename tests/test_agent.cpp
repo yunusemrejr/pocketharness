@@ -1824,8 +1824,8 @@ TEST(agent_Old_Progress_Does_Not_Renew_A_Failure_Only_Tail) {
         };
         Agent a(opts);
         std::string error = goal ? a.runGoal("diagnose safely") : a.runTurn("diagnose safely");
-        CHECK(error.find("no new successful observations") != std::string::npos);
-        CHECK_EQ(calls, 14);
+        CHECK(error.find("without new successful evidence") != std::string::npos);
+        CHECK_EQ(calls, 13);  // one discovery followed by twelve stalled rounds
         CHECK(!goal || a.goalPaused());
     }
     rmRf(home);
@@ -2156,10 +2156,13 @@ TEST(agent_Decision_Transcript_Preserves_Request_And_Final_Tool_Evidence) {
             response.text = "Original criterion recorded.";
             return Result<ChatResponse>::Ok(response);
         }
-        if (++calls <= 65)
+        if (++calls <= 65) {
+            // Keep this a growing-evidence fixture, rather than a stalled loop
+            // of two unchanged reads that the native recovery guard must stop.
+            (void)atomicWriteFile(home + (calls % 2 ? "/one" : "/two"), output + "\nOBSERVATION " + std::to_string(calls));
             response.calls = {{"read" + std::to_string(calls), "read", json::stringify(json::Object{
                 {"path", home + (calls % 2 ? "/one" : "/two")}})}};
-        else response.text = "Verification still reports the observed error.";
+        } else response.text = "Verification still reports the observed error.";
         return Result<ChatResponse>::Ok(response);
     };
     Agent agent(opts);
@@ -3093,7 +3096,7 @@ TEST(agent_Double_Parent_Executes_Own_Write_Once) {
     };
     Agent agent(opts);
     CHECK(agent.setDouble(true).empty());
-    CHECK(agent.runTurn("fix the bug").empty());
+    CHECK(agent.runTurn("fix the bug").find("turn incomplete: files changed without successful verification") == 0);
     CHECK_EQ(boxRead(tools.auth, "note.txt", 100).value, std::string("parent"));  // parent wrote, once
     CHECK(!boxExists(tools.auth, "evil.txt").value);  // streams wrote nothing
     CHECK(historyCallHas(agent, "m1"));
@@ -3704,7 +3707,10 @@ TEST(agent_Review_Fixes_Rerun_Changed_Work_Gates_Without_Repeating_Passed_Hooks)
         opts.tools = &tools;
         opts.review = true;
         opts.stopHooks = {"printf 'checked\\n' >> hook.log"};
-        int main = 0, reviews = 0;
+        int main = 0, reviews = 0, prefilters = 0;
+        opts.decide = [&](const json::Value&, const std::vector<Question>&, bool, double*) {
+            return std::map<std::string, double>{{"bad", ++prefilters == 1 ? .5 : 0}};
+        };
         opts.request = [&](const ChatRequest& req, const ChatCallbacks&) {
             ChatResponse r;
             if (req.system.find("strict senior reviewer") != std::string::npos) {
@@ -3722,7 +3728,8 @@ TEST(agent_Review_Fixes_Rerun_Changed_Work_Gates_Without_Repeating_Passed_Hooks)
         };
         Agent agent(opts);
         CHECK(agent.runTurn("Correct the title in this text file").empty());
-        CHECK_EQ(reviews, repairFile ? 2 : 1);
+        CHECK_EQ(reviews, 2);  // a corrected completion description also needs an actual approving verdict
+        CHECK_EQ(prefilters, 1);  // a cheap prefilter cannot override a council rejection
         auto hook = readFileBounded(ws + "/hook.log", 100);
         CHECK(hook.ok);
         CHECK_EQ(hook.value, std::string(repairFile ? "checked\nchecked\n" : "checked\n"));
@@ -4067,7 +4074,7 @@ TEST(agent_Unavailable_Council_Is_Incomplete_Not_Approved) {
         return Result<ChatResponse>::Ok(r);
     };
     Agent agent(opts);
-    CHECK(agent.runTurn("Implement and verify the migration across production modules").empty());
+    CHECK(agent.runTurn("Implement and verify the migration across production modules").find("turn incomplete: review unavailable") == 0);
     bool incomplete = false, noReview = false;
     for (const auto& n : notices) {
         incomplete = incomplete || n.find("INCOMPLETE: review unavailable") != std::string::npos;

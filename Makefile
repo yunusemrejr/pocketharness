@@ -17,7 +17,7 @@ BIN := pocket
 TEST_SRC := tests/test_main.cpp tests/test_json.cpp tests/test_common.cpp tests/test_config.cpp \
             tests/test_session.cpp tests/test_skills.cpp tests/test_sandbox.cpp \
             tests/test_provider.cpp tests/test_tools.cpp tests/test_agent.cpp \
-            tests/test_tui.cpp tests/test_process.cpp tests/test_transport.cpp \
+            tests/test_tui.cpp tests/test_process.cpp tests/test_transport.cpp tests/test_runtime.cpp \
             tests/test_brain.cpp tests/test_kit.cpp tests/test_audio.cpp tests/test_video.cpp tests/test_studio.cpp tests/test_cli.cpp tests/test_quality.cpp
 TEST_OBJ := $(TEST_SRC:.cpp=.o)
 TEST_LIB := $(filter-out src/main.o,$(OBJ))
@@ -59,6 +59,12 @@ package: $(BIN)
 bench: tests/benchmark_agent
 	./tests/benchmark_agent
 
+bench-runtime: tests/benchmark_runtime
+	./tests/benchmark_runtime
+
+tests/benchmark_runtime: tests/benchmark_runtime.cpp $(TEST_LIB)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(TEST_LIB) $(LDLIBS)
+
 tests/benchmark_agent: tests/benchmark_agent.cpp $(TEST_LIB)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(TEST_LIB) $(LDLIBS)
 
@@ -70,8 +76,8 @@ tests/benchmark_retrieval: tests/benchmark_retrieval.cpp $(TEST_LIB)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(TEST_LIB) $(LDLIBS)
 
 clean:
-	rm -f $(OBJ) $(BIN) $(TEST_OBJ) $(TEST_BIN) tests/benchmark_agent tests/benchmark_agent.d tests/benchmark_retrieval tests/benchmark_retrieval.d $(OBJ:.o=.d) $(TEST_OBJ:.o=.d)
+	rm -f $(OBJ) $(BIN) $(TEST_OBJ) $(TEST_BIN) tests/benchmark_agent tests/benchmark_agent.d tests/benchmark_retrieval tests/benchmark_retrieval.d tests/benchmark_runtime tests/benchmark_runtime.d $(OBJ:.o=.d) $(TEST_OBJ:.o=.d)
 
 -include $(OBJ:.o=.d) $(TEST_OBJ:.o=.d)
 
-.PHONY: all test sanitize install clean check-workflows package bench bench-retrieval
+.PHONY: all test sanitize install clean check-workflows package bench bench-runtime bench-retrieval

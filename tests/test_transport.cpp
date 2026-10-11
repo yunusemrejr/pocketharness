@@ -1,12 +1,14 @@
 // Real curl + confined child + localhost HTTP fixtures. No API keys or model calls.
 #include "mini.h"
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <thread>
 #include <chrono>
 #include <functional>
 #include <limits>
+#include <stdexcept>
 #include "../src/oversee.h"
 #include "../src/provider.h"
 
@@ -107,6 +109,33 @@ TEST(transport_Stream_And_Nonstream_Fallback) {
     server.join();
     CHECK(server.requests[0].find("stable system") != std::string::npos);
     CHECK(server.requests[0].find("Authorization:") == std::string::npos);
+    rmRf(dir);
+    return "";
+}
+
+TEST(transport_Throwing_Callback_Cleans_Private_Request_Staging) {
+    std::string dir = makeTempDir("pocket-http-throw");
+    HomeGuard hg(dir);
+    const std::string stream = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"
+                               "data: [DONE]\n\n";
+    LocalServer server({http(stream)});
+    CHECK(!server.url.empty());
+    auto req = requestFor(server);
+    ChatCallbacks cb;
+    cb.onToken = [](std::string_view) { throw std::runtime_error("stream failed"); };
+    EnvGuard fakeKey("POCKET_FIXTURE_KEY", "fixture-only-credential");
+    req.model.provider.keyEnv = "POCKET_FIXTURE_KEY";
+    bool threw = false;
+    try { (void)chatRequest(req, cb); }
+    catch (const std::runtime_error& error) { threw = std::string(error.what()) == "stream failed"; }
+    CHECK(threw);
+    server.join();
+    DIR* staged = opendir(stateDir().c_str());
+    CHECK(staged);
+    bool leaked = false;
+    while (auto* entry = readdir(staged)) leaked |= startsWith(entry->d_name, "curl-");
+    closedir(staged);
+    CHECK(!leaked && server.requests.size() == 1);
     rmRf(dir);
     return "";
 }

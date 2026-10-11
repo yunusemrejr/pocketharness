@@ -347,6 +347,18 @@ TEST(tools_Hook_Substitution_Is_Single_Pass_And_Quoted) {
     return "";
 }
 
+TEST(tools_Hooks_Require_Exit_Zero_Even_For_NoMatch_Commands) {
+    ToolFixture f;
+    CHECK(f.ok);
+    const std::string cmd = "test -e absent-file";
+    auto exploratory = runTool(f.env, "bash", json::stringify(json::Object{{"command", cmd}}));
+    CHECK(exploratory.ok && exploratory.output.find("[exit: 1]") == 0);
+    auto hook = runHook(f.env, cmd);
+    CHECK(!hook.ok && hook.output.find("[exit: 1]") == 0);
+    CHECK(hook.output.find("no match") == std::string::npos);
+    return "";
+}
+
 TEST(tools_Empty_File_Is_Readable_And_Private_Modes_Persist) {
     ToolFixture f;
     CHECK(f.ok);

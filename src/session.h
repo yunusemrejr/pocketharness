@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,10 @@ struct SessionEvent {
     std::string imgFile{};
     std::string imgMime{};
     json::Value replay{};  // provider continuation data on assistant events
+    // The exact model-visible result, including caps/distillation/references.
+    // Absent in older logs, which replay their bounded raw text as before.
+    std::optional<std::string> toolWire{};
+    std::string toolResultRef{};
 };
 
 struct SessionInfo {
@@ -129,6 +134,9 @@ struct SessionMeta {
     long doubles = 0;  // twin first-pass executions (launched streams, any outcome)
     struct Reminder { std::string text; int64_t nextAtMs = 0; };
     std::vector<Reminder> reminders;  // human /reminder instructions, independent schedules
+    // Unresolved goal checks survive a process restart and compaction.
+    bool pendingVerification = false;
+    std::vector<std::string> pendingChangedFiles;
 };
 inline constexpr size_t kMaxReminders = 8;
 inline constexpr size_t kMaxReminderBytes = 4000;

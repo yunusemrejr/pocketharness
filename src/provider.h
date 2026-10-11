@@ -42,6 +42,7 @@ struct ChatMessage {
     std::string toolCallId;           // tool messages only
     std::vector<ChatImage> images{};  // user messages only (empty by default)
     json::Value replay{};  // signed/opaque reasoning, scoped to the originating model
+    std::string toolResultRef{};  // internal deduplication anchor; never sent as provider metadata
 };
 
 struct ChatRequest {

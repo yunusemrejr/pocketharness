@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Preserve exact distilled/deduplicated model-visible tool results on resume,
+  retaining raw receipts separately. Materialize referenced evidence before
+  compaction removes its anchor, and reject references to shadowed call IDs.
+- Count context incrementally instead of repeatedly serializing all opaque
+  reasoning. Invalidate estimates on resume, compaction and image eviction;
+  keep model selection, thinking settings and provider schemas unchanged.
+- Parse fragmented SSE events once when complete, avoiding quadratic scans of
+  unfinished large events while preserving multiline and CRLF behavior.
+- Bound autonomous failure loops: one strategy correction after six rounds
+  without new successful evidence, pause after twelve, renew on new evidence.
+- Require exit code 0 for verification and hooks. Preserve exploratory no-match
+  behavior without letting it certify a change. Unresolved checks return an
+  incomplete error; goals cannot audit past them, including after restart.
+- Require an approving verdict after a council rejection; a cheap prefilter
+  cannot override it. Retain bounded review attempts and reuse passed hooks.
+- Reap subprocesses, close descriptors, restore SIGPIPE state and remove private
+  request staging when streaming callbacks throw. Add runtime regressions,
+  offline benchmarks and [measurement details](docs/runtime-efficiency.md).
 - Port YunusPi's native essentials: session-local `/reminder` instructions with
   independent five-minute schedules, resume/compaction persistence, bounded
   catch-up and no idle wakeups; task-selective, source-attributed Markdown

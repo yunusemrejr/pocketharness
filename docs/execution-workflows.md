@@ -20,11 +20,23 @@ still receives a completion check.
 The original request establishes the risk floor. Successful read subtasks use
 low reasoning; implementation uses medium; observed failures use high.
 Configured reviewer rosters supply one reviewer for small changes and up to
-three for complex/risky work. An objection followed by edits invalidates review
-and lint state and permits one fresh review pass. Unchanged work reuses passed
+three for complex/risky work. An objection requires a correction or an
+evidence-backed response and a follow-up approving verdict, within two council
+passes. A cheap prefilter cannot override a council rejection. Edits invalidate
+review and lint state. Unchanged work reuses passed
 stop hooks. Local observers address repeated failure or stalled progress with
 bounded calls; Jev/Span retain ambiguity, output-quality and goal-audit duties.
 Goals still need deliverables, passing completion hooks and audit evidence.
+Only an actual exit code 0 can satisfy verification or a hook; the ordinary
+bash tool may still report a silent search/test exit 1 as a useful no-match
+result. Unresolved required checks return an incomplete error and a nonzero
+print-mode exit. Goal checkpoints retain outstanding verification and changed
+paths through restart and compaction, so an audit cannot erase those obligations.
+
+An autonomous loop without new successful evidence receives one strategy
+correction after six tool rounds and pauses after twelve. This catches
+alternating failures as well as exact repeated batches. Successful new evidence
+renews the consecutive window; ordinary round/cycle budgets remain in force.
 
 Native essentials from YunusPi also include durable `/reminder` schedules and
 task-selective project knowledge in `.pocket/memory.md`/`.pocket/notes/*.md`.
@@ -85,6 +97,7 @@ when the artifact changes or evidence remains unresolved.
 make -j4 test
 make check-workflows
 make bench
+make bench-runtime
 ./scripts/test-release.sh
 # After updating kVersion and CHANGELOG and committing verified changes:
 git tag -a vVERSION -m 'Pocket Harness VERSION'

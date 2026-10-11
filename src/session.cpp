@@ -52,6 +52,16 @@ bool validReminder(const SessionMeta::Reminder& reminder) {
            reminder.nextAtMs <= 8640000000000000LL;
 }
 
+bool validPendingChanges(const std::vector<std::string>& files) {
+    if (files.size() > 4096) return false;
+    size_t bytes = 0;
+    for (const auto& path : files) {
+        if (path.empty() || path.size() > 4096 || path.find('\0') != std::string::npos) return false;
+        bytes += path.size();
+    }
+    return bytes <= (256u << 10);
+}
+
 bool regularFd(int fd) {
     struct stat st{};
     return fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
@@ -255,7 +265,11 @@ json::Value sessionEventToJson(const SessionEvent& ev) {
     if (!ev.toolId.empty()) o["id"] = json::Value(ev.toolId);
     if (!ev.toolName.empty()) o["name"] = json::Value(ev.toolName);
     if (!ev.toolArgs.empty()) o["args"] = json::Value(ev.toolArgs);
-    if (ev.type == "tool_result") o["ok"] = json::Value(ev.toolOk);
+    if (ev.type == "tool_result") {
+        o["ok"] = json::Value(ev.toolOk);
+        if (ev.toolWire) o["wire"] = *ev.toolWire;
+        if (!ev.toolResultRef.empty()) o["wire_ref"] = ev.toolResultRef;
+    }
     if (ev.type == "image") {
         o["file"] = json::Value(ev.imgFile);
         o["mime"] = json::Value(ev.imgMime);
@@ -272,6 +286,8 @@ SessionEvent sessionEventFromJson(const json::Value& v) {
     ev.toolName = v.at("name").asStr();
     ev.toolArgs = v.at("args").asStr();
     ev.toolOk = v.at("ok").asBool(true);
+    if (v.at("wire").isStr()) ev.toolWire = v.at("wire").asStr();
+    ev.toolResultRef = v.at("wire_ref").asStr();
     ev.imgFile = v.at("file").asStr();
     ev.imgMime = v.at("mime").asStr();
     return ev;
@@ -526,6 +542,16 @@ Result<SessionMeta> sessionLoadMeta(const std::string& id) {
     m.latestRequest = v.value.at("latest_request").asStr();
     m.doubleEnabled = v.value.at("double_enabled").asBool(false);
     m.doubles = v.value.at("doubles").asInt(0);
+    const auto& pending = v.value.at("pending_changed_files");
+    const auto& unverified = v.value.at("pending_verification");
+    if ((!pending.isNull() && !pending.isArr()) || (!unverified.isNull() && !unverified.isBool()))
+        return Result<SessionMeta>::Err("invalid pending goal checks");
+    for (const auto& path : pending.asArr()) {
+        if (!path.isStr()) return Result<SessionMeta>::Err("invalid pending goal path");
+        m.pendingChangedFiles.push_back(path.asStr());
+    }
+    if (!validPendingChanges(m.pendingChangedFiles)) return Result<SessionMeta>::Err("invalid pending goal paths");
+    m.pendingVerification = unverified.asBool(false);
     const auto& reminders = v.value.at("reminders");
     if (!reminders.isNull() && !reminders.isArr())
         return Result<SessionMeta>::Err("invalid reminder checkpoint");
@@ -545,6 +571,7 @@ Result<SessionMeta> sessionLoadMeta(const std::string& id) {
 
 VoidResult sessionSaveMeta(const std::string& id, const SessionMeta& m) {
     if (!validId(id)) return VoidResult::Err("bad session id");
+    if (!validPendingChanges(m.pendingChangedFiles)) return VoidResult::Err("invalid pending goal paths");
     if (m.reminders.size() > kMaxReminders) return VoidResult::Err("too many reminders");
     for (const auto& reminder : m.reminders)
         if (!validReminder(reminder)) return VoidResult::Err("invalid reminder checkpoint");
@@ -588,6 +615,10 @@ VoidResult sessionSaveMeta(const std::string& id, const SessionMeta& m) {
     o["latest_request"] = m.latestRequest;
     o["double_enabled"] = json::Value(m.doubleEnabled);
     o["doubles"] = json::Value(m.doubles);
+    o["pending_verification"] = m.pendingVerification;
+    json::Array pending;
+    for (const auto& path : m.pendingChangedFiles) pending.push_back(path);
+    o["pending_changed_files"] = std::move(pending);
     json::Array reminders;
     for (const auto& reminder : m.reminders)
         reminders.push_back(json::Object{{"text", reminder.text}, {"next_at_ms", reminder.nextAtMs}});

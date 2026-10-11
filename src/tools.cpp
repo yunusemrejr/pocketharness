@@ -460,7 +460,7 @@ bool isQueryNoMatch(const std::string& cmd, int exitCode, const std::string& err
     return false;
 }
 
-ToolResult spawnBash(ToolEnv& env, const std::string& cmd, long timeoutSec) {
+ToolResult spawnBash(ToolEnv& env, const std::string& cmd, long timeoutSec, bool acceptNoMatch = true) {
     ToolResult r;
     // Read-only passes never spawn recursive pocket children (the allowlist
     // has no pocket), so they skip config staging too — which also keeps two
@@ -573,7 +573,7 @@ ToolResult spawnBash(ToolEnv& env, const std::string& cmd, long timeoutSec) {
         return r;
     }
     r.ok = (sr.termSig == 0 && sr.exitCode == 0);
-    if (!r.ok && isQueryNoMatch(cmd, sr.exitCode, sr.err)) {
+    if (!r.ok && acceptNoMatch && isQueryNoMatch(cmd, sr.exitCode, sr.err)) {
         r.ok = true;
         out += "[note: exit 1 from a search/test command usually means no match, not a tool failure]\n";
     }
@@ -819,7 +819,9 @@ ToolResult runHook(ToolEnv& env, std::string cmd, const std::string& var, const 
         cmd = expandHook(cmd, {{var, value}});
     }
     if (!env.auth) return {false, "hook: tool authority unavailable"};
-    return spawnBash(env, cmd, env.cfg ? env.cfg->bashTimeoutSec : 120);
+    // Hooks are assertions. A silent `test`/`grep` exit 1 must fail a hook,
+    // even though an ordinary exploratory query may report it as no match.
+    return spawnBash(env, cmd, env.cfg ? env.cfg->bashTimeoutSec : 120, false);
 }
 
 std::string undoLast(ToolEnv& env) {

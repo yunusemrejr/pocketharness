@@ -21,6 +21,7 @@ jobs:
       - run: make -j2 test CXX=${{ matrix.compiler }}
       - run: make check-workflows
       - run: make bench CXX=${{ matrix.compiler }}
+      - run: make bench-runtime CXX=${{ matrix.compiler }}
       - name: Package and installation smoke
         run: ./scripts/test-release.sh
       - name: Real browser and media export

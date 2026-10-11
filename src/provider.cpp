@@ -461,27 +461,36 @@ Result<CodexAuth> codexAuth() {
 }
 
 std::vector<std::string> sseSplit(std::string_view chunk, std::string& carry) {
+    const size_t prior = carry.size();
     carry.append(chunk);
     std::vector<std::string> out;
-    size_t consumed = 0, lineStart = 0;
-    std::string data;
-    while (true) {
-        size_t end = carry.find('\n', lineStart);
+    size_t consumed = 0;
+    // Only newly arrived bytes can complete an event. Do not rescan/rebuild a
+    // large unfinished event on every network fragment (quadratic time).
+    for (size_t scan = prior ? prior - 1 : 0;;) {
+        size_t end = carry.find('\n', scan);
         if (end == std::string::npos) break;
-        std::string_view line(carry.data() + lineStart, end - lineStart);
-        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-        if (line.empty()) {
-            if (!data.empty()) { data.pop_back(); out.push_back(std::move(data)); data.clear(); }
-            consumed = end + 1;
-        } else if (startsWith(line, "data:")) {
-            line.remove_prefix(5);
-            if (!line.empty() && line.front() == ' ') line.remove_prefix(1);
-            data.append(line);
-            data += '\n';
+        scan = end + 1;
+        bool blank = end == 0 || carry[end - 1] == '\n' ||
+            (carry[end - 1] == '\r' && (end == 1 || carry[end - 2] == '\n'));
+        if (!blank) continue;
+        std::string data;
+        for (size_t lineStart = consumed; lineStart < end;) {
+            size_t lineEnd = carry.find('\n', lineStart);
+            std::string_view line(carry.data() + lineStart, lineEnd - lineStart);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (startsWith(line, "data:")) {
+                line.remove_prefix(5);
+                if (!line.empty() && line.front() == ' ') line.remove_prefix(1);
+                data.append(line);
+                data += '\n';
+            }
+            lineStart = lineEnd + 1;
         }
-        lineStart = end + 1;
+        if (!data.empty()) { data.pop_back(); out.push_back(std::move(data)); }
+        consumed = end + 1;
     }
-    carry.erase(0, consumed);  // retain the entire unfinished event, including multiline data
+    if (consumed) carry.erase(0, consumed);
     return out;
 }
 
@@ -1091,10 +1100,23 @@ Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks
         std::string bodyPath = stage + "/req.json";
         std::string hdrPath = stage + "/resp.hdr";
         std::string cfgPath = stage + "/curl.conf";
+        struct StagingCleanup {
+            const std::string& body;
+            const std::string& headers;
+            const std::string& config;
+            const std::string& directory;
+            bool cleared = false;
+            void clear() noexcept {
+                if (cleared) return;
+                cleared = true;
+                unlink(body.c_str()); unlink(headers.c_str()); unlink(config.c_str());
+                rmdir(directory.c_str());
+            }
+            ~StagingCleanup() { clear(); }
+        } cleanup{bodyPath, hdrPath, cfgPath, stage};
         {
             auto w = atomicWriteFile(bodyPath, bodyJson, 0600);
             if (!w.ok) {
-                rmdir(stage.c_str());
                 return Result<ChatResponse>::Err("cannot stage request: " + w.error);
             }
             // curl -K config carries the secret header so the key never
@@ -1110,8 +1132,6 @@ Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks
                     conf = "header = \"x-api-key: " + key.value + "\"\n";
                 auto w2 = atomicWriteFile(cfgPath, conf, 0600);
                 if (!w2.ok) {
-                    unlink(bodyPath.c_str());
-                    rmdir(stage.c_str());
                     return Result<ChatResponse>::Err("cannot stage request: " + w2.error);
                 }
             }
@@ -1235,13 +1255,10 @@ Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks
             }
             cb.onUsage(usage);
         }
-        unlink(bodyPath.c_str());
-        unlink(cfgPath.c_str());
         int http = readHttpStatus(hdrPath);
         auto headers = readFileBounded(hdrPath, 1 << 20);
         long retryAfter = headers.ok ? retryAfterMs(headers.value) : 0;
-        unlink(hdrPath.c_str());
-        rmdir(stage.c_str());  // last: only succeeds once the dir is empty
+        cleanup.clear();  // before backoff; the destructor also covers throwing callbacks
 
         if (r.cancelled) return Result<ChatResponse>::Err("cancelled");
         if (r.truncated) return Result<ChatResponse>::Err("provider response exceeds 8 MiB limit");

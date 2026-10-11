@@ -77,6 +77,8 @@ validation/delivery, media production and shared hosting. Design guidance preser
 project identity and repairs specific generic patterns. See [execution and workflow
 contracts](docs/execution-workflows.md), [native YunusPi essentials and retrieval measurements](docs/native-essentials.md)
 and [measured execution benchmarks](docs/benchmarks-0.12.0.md).
+The [runtime measurements](docs/runtime-efficiency.md) cover resume context,
+fragmented streams, repeated context accounting and stalled recovery.
 
 Tagged releases publish a checked Linux binary with bundled skills and checksums.
 The archive installer preserves your configuration, sessions and personal skills.
@@ -198,6 +200,9 @@ Weak and strong models get the same standards, enforced by the harness:
    uses the same content checks for explicit inspection.
 4. **Watchmaker.** The same call failing three times gets a "change
    approach" note; long turns get a convergence check; identical batches stop.
+   Autonomous work also catches alternating failures: six rounds without new
+   successful evidence receive a strategy correction; twelve pause with the
+   work saved. Fresh successful evidence renews that window.
    Model quirks are absorbed instead of ending the turn: a reasoning-only
    (empty) reply is retried with a concise action request; only adaptive
    non-Anthropic requests may disable thinking. Explicit thinking and Anthropic
@@ -211,7 +216,11 @@ Weak and strong models get the same standards, enforced by the harness:
    Failing `stop` hooks → their output. Changed work → the **review
    council**: Span prefilters (clean work skips the paid review), then a proportionate subset of the configured
    `review` roster answers LGTM or defects; a majority of objections goes
-   back to the worker once.
+   back to the worker. A rejection needs an approving follow-up review within
+   the bounded review budget. Required checks that remain unresolved return an
+   incomplete error (`pocket -p` exits nonzero), never a successful receipt.
+   Verification and hooks require exit code 0; a search/test "no match" is
+   useful exploratory evidence but cannot certify changed work.
 6. **Goals.** `/goal TEXT` (or `pocket -g`) runs turns until an audit says
    the goal is met: the `fast` model audits the evidence digest and lists
    what remains. A small decision model cannot certify completion. Stricter limits,
@@ -220,6 +229,8 @@ Weak and strong models get the same standards, enforced by the harness:
    deleting progress. A follow-up to a paused goal resumes it with that input.
    Goals survive session restart: `pocket --resume` restores them paused until
    you submit a follow-up or use `/goal resume`.
+   Outstanding verification and changed paths survive restart too; an audit
+   cannot certify a goal while required verification or review is unresolved.
 
 Judge activity appears in the transcript while work runs: Jev, Span, and the
 local LM report requests and outcomes. Cached answers are explicitly marked

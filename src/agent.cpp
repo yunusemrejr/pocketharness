@@ -45,6 +45,25 @@ std::string capToolResult(const std::string& s) {
            " bytes; request a narrower range for details]...\n" + s.substr(tail);
 }
 
+// A kept reference must remain useful after its original result is summarized.
+// Resolve by the nearest preceding ID, just as a tool transcript is read. New
+// references only target full results, so there are no chains to chase.
+void retainToolEvidence(std::vector<ChatMessage>& messages, size_t cut) {
+    std::map<std::string, size_t> results;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        auto& m = messages[i];
+        if (m.role != "tool") continue;
+        if (i >= cut && !m.toolResultRef.empty()) {
+            auto target = results.find(m.toolResultRef);
+            if (target != results.end() && target->second < cut) {
+                m.content = messages[target->second].content;
+                m.toolResultRef.clear();
+            }
+        }
+        results[m.toolCallId] = i;
+    }
+}
+
 std::string findProjectInstructions(const std::string& workspace) {
     // Walk up from the workspace to the filesystem root (stopping above
     // $HOME is wrong too; just walk up, nearest wins, POCKET.md > AGENTS.md).
@@ -182,6 +201,9 @@ VoidResult Agent::restore(const std::string& sessionId) {
     } else if (!m.goalStatus.empty() && m.goalStatus != "none") {
         return VoidResult::Err("goal checkpoint has no goal");
     }
+    unverified_ = goalStatus_ == GoalStatus::Paused && m.pendingVerification;
+    if (opts_.tools && goalStatus_ == GoalStatus::Paused)
+        opts_.tools->changedFiles = m.pendingChangedFiles;
     stats_ = AgentStats{};
     lastEstimate_ = 0;
     stats_.turns = m.turns;
@@ -209,6 +231,7 @@ VoidResult Agent::restore(const std::string& sessionId) {
     // event is already inside its summary, so replay starts there. Without
     // this a resume sees pre-compact history twice (once raw, once summed).
     messages_.clear();
+    invalidateContextEstimate();
     std::vector<ChatImage> imgBuf;  // image events attach to the next user message
     std::map<std::string, ToolCall> historicalCalls;
     for (size_t i = 0; i < loaded.value.events.size(); ++i) {
@@ -246,6 +269,8 @@ VoidResult Agent::restore(const std::string& sessionId) {
                 historicalCalls[tc.at("id").asStr()] = messages_.back().toolCalls.back();
             }
             if (messages_.back().replay.isObj()) messages_.back().replay.asObj().erase("calls");
+            if (messages_.back().replay.isObj() && messages_.back().replay.asObj().empty())
+                messages_.back().replay = json::Value{};
         } else if (ev.type == "tool_call") {
             // Attach to the owning assistant message, scanning back past
             // earlier results of the SAME round (one assistant message can
@@ -275,10 +300,12 @@ VoidResult Agent::restore(const std::string& sessionId) {
                     opts_.tools->videoDocLoaded |= name == kVideoDocSkill;
                 }
             }
-            messages_.push_back(ChatMessage{"tool", capToolResult(ev.text), {}, ev.toolId});
+            messages_.push_back(ChatMessage{"tool", capToolResult(ev.toolWire ? *ev.toolWire : ev.text), {}, ev.toolId});
+            if (ev.toolWire) messages_.back().toolResultRef = ev.toolResultRef;
         } else if (ev.type == "compact") {
             size_t cut = ev.replay.at("cut").asInt((long)messages_.size());
             if (cut > messages_.size()) return VoidResult::Err("invalid compaction checkpoint");
+            retainToolEvidence(messages_, cut);
             messages_.erase(messages_.begin(), messages_.begin() + cut);
             messages_.insert(messages_.begin(), ChatMessage{"user", "[Summary of earlier work]\n" + ev.text, {}, ""});
             messages_.front().replay = json::Object{{"compact_summary",
@@ -370,6 +397,9 @@ void Agent::saveStats() {
     m.doubleEnabled = double_;
     m.doubles = stats_.doubles;
     m.reminders = reminders_;
+    const bool pendingGoal = goalStatus_ == GoalStatus::Active || goalStatus_ == GoalStatus::Paused;
+    m.pendingVerification = pendingGoal && unverified_;
+    m.pendingChangedFiles = pendingGoal && opts_.tools ? opts_.tools->changedFiles : std::vector<std::string>{};
     auto saved = sessionSaveMeta(opts_.sessionId, m);
     if (!saved.ok) persistenceError_ = saved.error;
     if (!opts_.parentUsageDir.empty()) {
@@ -544,16 +574,20 @@ std::string Agent::attachImage(const std::string& path) {
 }
 
 long Agent::estimateContext() const {
-    long n = estTokens(system_);
-    for (const auto& m : messages_) {
-        n += estTokens(m.content) + 24;
-        for (const auto& tc : m.toolCalls) n += estTokens(tc.argsJson) + 16;
-        n += (long)m.images.size() * kImageEstTokens;
-        if (!m.replay.isNull()) n += estTokens(json::stringify(m.replay));
+    if (estimatedTokens_ < 0) {
+        estimatedTokens_ = estTokens(system_);
+        estimatedMessages_ = 0;
+        for (const auto& t : toolDefs_)
+            estimatedTokens_ += estTokens(t.description) + estTokens(t.paramsJson);
     }
-    // Tool schemas ride along every request too.
-    for (const auto& t : toolDefs_) n += estTokens(t.description) + estTokens(t.paramsJson);
-    return n;
+    for (; estimatedMessages_ < messages_.size(); ++estimatedMessages_) {
+        const auto& m = messages_[estimatedMessages_];
+        estimatedTokens_ += estTokens(m.content) + 24;
+        for (const auto& tc : m.toolCalls) estimatedTokens_ += estTokens(tc.argsJson) + 16;
+        estimatedTokens_ += (long)m.images.size() * kImageEstTokens;
+        if (!m.replay.isNull()) estimatedTokens_ += estTokens(json::stringify(m.replay));
+    }
+    return estimatedTokens_;
 }
 
 long Agent::contextUsed() const {
@@ -572,9 +606,16 @@ long Agent::completionBudget() const {
 
 std::string validateHistory(const std::vector<ChatMessage>& msgs) {
     std::set<std::string> pending;
+    std::map<std::string, const ChatMessage*> results;
     for (const auto& m : msgs) {
         if (m.role == "tool") {
             if (!pending.erase(m.toolCallId)) return "orphan/duplicate tool result '" + m.toolCallId + "'";
+            if (!m.toolResultRef.empty()) {
+                auto target = results.find(m.toolResultRef);
+                if (target == results.end() || !target->second->toolResultRef.empty())
+                    return "missing/indirect tool result reference '" + m.toolResultRef + "'";
+            }
+            results[m.toolCallId] = &m;
         } else {
             if (!pending.empty()) return "unanswered tool call '" + *pending.begin() + "'";
             for (const auto& tc : m.toolCalls)
@@ -965,8 +1006,10 @@ std::string Agent::compactNow() {
     lastEstimate_ = 0;
     appendSession(checkpoint);
     if (!persistenceError_.empty()) return persistenceError_;
+    retainToolEvidence(messages_, keepFrom);
     std::vector<ChatMessage> kept(messages_.begin() + (long)keepFrom, messages_.end());
     messages_.clear();
+    invalidateContextEstimate();
     messages_.push_back(ChatMessage{"user", "[Summary of earlier work]\n" + summary, {}, ""});
     messages_.front().replay = json::Object{{"compact_summary", text.substr(0, 24000)}};
     messages_.insert(messages_.end(), kept.begin(), kept.end());
@@ -997,6 +1040,7 @@ void Agent::pushUser(const std::string& text) {
         size_t total = um.images.size();
         for (const auto& m : messages_) total += m.images.size();
         if (total > 12) {
+            invalidateContextEstimate();
             size_t keep = um.images.size() >= 4 ? 0 : 4 - um.images.size();
             for (size_t i = messages_.size(); i-- > 0;) {
                 auto& m = messages_[i];
@@ -1402,7 +1446,7 @@ std::string Agent::stopGate(const std::string& text) {
         return "";
     }
     bool prefilter = !goalMode && taskPolicy_.scale < TaskScale::Complex &&
-                     opts_.review && changed && !reviewed_ && reviewPasses_ < 2;
+                     opts_.review && changed && !reviewed_ && reviewPasses_ == 0;
     std::map<std::string, double> assessment;
     bool assessed = false;
     if (opts_.autonomy && turnNudges_ < (goalMode ? 4 : 2)) {
@@ -1519,10 +1563,9 @@ std::string Agent::stopGate(const std::string& text) {
         ++reviewPasses_;
         ReviewVerdict verdict = ReviewVerdict::Cancelled;
         std::string follow = councilReview(&verdict);
-        // Only a real verdict counts as reviewed. Unavailable/cancelled leave
-        // the change unreviewed (turnIncomplete_ records why); the pass budget
-        // above still bounds how often a review is attempted.
-        if (verdict == ReviewVerdict::Approved || verdict == ReviewVerdict::Rejected) reviewed_ = true;
+        // A rejection needs a correction or an evidence-backed response and
+        // another verdict. Exhausting the pass budget cannot turn it into a pass.
+        reviewed_ = verdict == ReviewVerdict::Approved;
         return follow;
     }
     return "";
@@ -1655,6 +1698,7 @@ std::string outcomeReason(const std::string& error) {
     if (startsWith(error, "goal audit ")) return "audit_error";
     if (startsWith(error, "session persistence failed:")) return "persistence_error";
     if (startsWith(error, "context budget exhausted")) return "context_limit";
+    if (startsWith(error, "turn incomplete:")) return "incomplete";
     if (startsWith(error, "stopped: three identical")) return "repeated_tools";
     return "error";
 }
@@ -2333,6 +2377,7 @@ std::string Agent::runTurn(const std::string& userText) {
         // unresolved. Say so, in the UI and the session log, instead of
         // letting an exhausted check look like a pass.
         if (opts_.onNotice) opts_.onNotice("INCOMPLETE: " + turnIncomplete_);
+        error = "turn incomplete: " + turnIncomplete_;
         recordOutcome("turn", "incomplete", turnIncomplete_);
     } else recordOutcome("turn", reason, error);
     return persistenceError_.empty() ? error : "session persistence failed: " + persistenceError_;
@@ -2466,6 +2511,7 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
     int emptyReplies = 0, lengthRetries = 0;
     int progressAdvisories = 0, progressChecks = 0, lastProgressCheck = -6;
     int lastProgressRound = -1;
+    bool stagnationNudged = false;
     std::deque<std::string> recentTools;
     // Reuse exact results before paid relevance decisions. Bounded per-turn
     // storage avoids retaining old tasks; a reference is usable only while
@@ -2519,6 +2565,8 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
                 return "invalid tool call batch: missing name/id or duplicate id; no tools executed";
         messages_.push_back(ChatMessage{"assistant", answer, calls, ""});
         messages_.back().replay = response.value.replay;
+        if (messages_.back().replay.isObj() && messages_.back().replay.asObj().empty())
+            messages_.back().replay = json::Value{};
         SessionEvent assistant{"assistant", answer, "", "", "", true};
         assistant.replay = response.value.replay.isObj() ? response.value.replay : json::Object{};
         json::Array batch;
@@ -2531,6 +2579,10 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
             std::string follow = stopGate(answer);
             if (opts_.cancel && opts_.cancel->load()) return "cancelled";
             if (follow.empty()) {
+                if (unverified_) turnIncomplete_ = "files changed without successful verification";
+                else if ((opts_.review || goalStatus_ == GoalStatus::Active) && opts_.tools &&
+                         !opts_.tools->changedFiles.empty() && !reviewed_ && turnIncomplete_.empty())
+                    turnIncomplete_ = "required independent review remains unresolved";
                 saveStats();
                 return persistenceError_.empty() ? "" : "session persistence failed: " + persistenceError_;
             }
@@ -2581,7 +2633,7 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
                 observation.find("\nFAIL ") != std::string::npos || observation.find("\nFAILED (") != std::string::npos ||
                 observation.find("\nok: False") != std::string::npos || startsWith(observation, "ok: False"));
             batchFailed = batchFailed || !tr.ok || explicitFailure;
-            if (tc.name == "bash" && tr.ok && !explicitFailure) {
+            if (tc.name == "bash" && tr.ok && !explicitFailure && startsWith(tr.output, "[exit: 0]\n")) {
                 // A successful command is not a verification: pwd/true/ls must
                 // not clear the flag a mutation raised. Only a build, test, run
                 // or probe-style command does; a later mutation re-raises it.
@@ -2607,7 +2659,7 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
             // Watchmaker: an identical call failing again is a strategy problem.
             if ((!tr.ok || explicitFailure) && ++failures[tc.name + tc.argsJson] == 3)
                 content += "\n[overseer] This exact call has now failed 3 times. Stop retrying it; change approach.";
-            std::string wire;
+            std::string wire, wireRef;
             size_t resultHash = std::hash<std::string>{}(content);
             if (resultCacheCompactions != stats_.compactions) {
                 resultCache.clear();
@@ -2619,8 +2671,12 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
                     if (it->hash != resultHash || it->raw != content) continue;
                     size_t i = it->message;
                     if (i >= turnStart_ && i < messages_.size() && i + 200 > messages_.size() &&
-                        messages_[i].role == "tool" && messages_[i].toolCallId == it->id && messages_[i].content == it->wire) {
+                        messages_[i].role == "tool" && messages_[i].toolCallId == it->id && messages_[i].content == it->wire &&
+                        std::none_of(messages_.begin() + i + 1, messages_.end(), [&](const ChatMessage& m) {
+                            return m.role == "tool" && m.toolCallId == it->id;
+                        })) {
                         wire = "[identical to the earlier result of call " + it->id + "; tool executed again]";
+                        wireRef = it->id;
                         ++stats_.deduped;
                     }
                 }
@@ -2637,7 +2693,11 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
                 }
             }
             messages_.push_back(ChatMessage{"tool", wire, {}, tc.id});
-            appendSession(SessionEvent{"tool_result", content, tc.id, tc.name, "", tr.ok});
+            messages_.back().toolResultRef = wireRef;
+            SessionEvent result{"tool_result", content, tc.id, tc.name, "", tr.ok};
+            if (wire != capToolResult(content)) result.toolWire = wire;
+            result.toolResultRef = wireRef;
+            appendSession(result);
         }
         // Adaptive thinking: think hard after failures, check edits with
         // moderate effort, skim through successful reading.
@@ -2657,9 +2717,9 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
             opts_.tools->viewImages.clear();
             pushUser("[harness] " + std::to_string(n) + " image(s) you read, attached for visual inspection.");
         }
-        if (round > 0 && round % 25 == 0 && !messages_.empty() && messages_.back().role == "tool")
-            messages_.back().content += "\n[overseer] " + std::to_string(round) +
-                                        " rounds in: if not converging, step back and simplify the approach.";
+        if (round > 0 && round % 25 == 0)
+            pushUser("[harness] " + std::to_string(round) +
+                     " rounds in: if not converging, step back and simplify the approach.");
         saveStats();  // one sidecar update per batch, not per individual tool
         if (opts_.cancel && opts_.cancel->load()) return "cancelled";
         if (goalYield_ && goalYield_()) {
@@ -2695,6 +2755,18 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
         else repeats = 0;
         previousBatch = std::move(signature);
         if (repeats >= 2) return "stopped: three identical tool batches made no progress";
+        // Alternating failed calls evade the identical-batch guard. Give one
+        // concrete strategy correction, then bound paid retries without new
+        // evidence. A successful new observation resets the consecutive window.
+        if (opts_.autonomy && taskObserved_.stalledRounds >= 6 && !stagnationNudged) {
+            stagnationNudged = true;
+            pushUser("[overseer] No new successful evidence in six tool rounds. Inspect the errors, change approach, "
+                     "and continue independent work. Do not repeat failed calls or broaden authority.");
+        }
+        if (opts_.autonomy && taskObserved_.stalledRounds >= 12) {
+            turnStopReason_ = "no_progress";
+            return "autonomous work paused: twelve tool rounds without new successful evidence; inspect errors and change approach";
+        }
     }
     // Earlier discovery must not buy another full chunk after a long tail of
     // failed repairs. Only evidence in the most recent twelve rounds renews it.

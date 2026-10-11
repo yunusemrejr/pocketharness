@@ -201,8 +201,8 @@ class Agent {
     std::string flushUsage();  // idle handoff/exit: collect child receipts before scratch is removed
 
     // Run one user turn to completion (may involve many model<->tool rounds).
-    // Returns error text, or "" on success. Partial work is already in the
-    // session either way.
+    // Returns error text (including unresolved required completion checks),
+    // or "" on success. Partial work is already in the session either way.
     std::string runTurn(const std::string& userText);
 
     // Force compaction now (used by /compact). Error text or "".
@@ -299,6 +299,7 @@ class Agent {
     std::string maybeCompact();
     long completionBudget() const;
     long estimateContext() const;
+    void invalidateContextEstimate() const { estimatedTokens_ = -1; estimatedMessages_ = 0; }
     void recordResponse(const ChatResponse& response, long elapsedMs, const ResolvedModel* m = nullptr,
                         bool side = false);
     void appendSession(const SessionEvent& ev);
@@ -318,6 +319,10 @@ class Agent {
     std::vector<ChatImage> pendingImages_;
     AgentStats stats_;
     std::vector<ToolDef> toolDefs_;
+    // History is append-only between explicit resets (resume/compaction/image
+    // eviction). Count each message's opaque replay once, including on UI reads.
+    mutable size_t estimatedMessages_ = 0;
+    mutable long estimatedTokens_ = -1;
     long lastEstimate_ = 0;
     std::string persistenceError_;
     std::string goal_;
