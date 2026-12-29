@@ -401,6 +401,38 @@ TEST(sandbox_Child_Landlock_And_NoNewPrivs) {
     return "";
 }
 
+TEST(sandbox_Child_Cannot_Read_Other_Processes) {
+    CHECK(setup().empty());
+    if (!sandboxCaps().landlock) return "";
+    std::string tmp = makeTempDir("pocket-sbproc");
+    ChildSpec cs;
+    cs.auth = &g_auth;
+    cs.workspace = g_auth.workspace;
+    cs.sessionTmp = tmp;
+    cs.allowNet = true;
+    SpawnOpts o;
+    o.exe = "/bin/sh";
+    // The environment of the harness and of other tools holds API keys. For
+    // root the kernel skips Landlock's check when CAP_PERFMON is there.
+    const std::string pid = std::to_string(getpid());
+    o.argv = {"sh", "-c", "head -c 1 /proc/" + pid + "/environ >/dev/null 2>&1 && echo OPEN; "
+                          "head -c 1 /proc/self/environ >/dev/null && echo OWN; grep CapEff /proc/self/status"};
+    o.env = {"PATH=/usr/bin:/bin", "A=b"};
+    o.childSetup = [cs]() { childEnterSandbox(cs); };
+    SpawnResult r = spawn(o);
+    CHECK(r.ok && r.out.find("OWN") != std::string::npos);
+    CHECK(r.out.find("OPEN") == std::string::npos);
+    if (geteuid() == 0) {  // but it still works on files of other users
+        CHECK(r.out.find("CapEff:\t0000000000000000") == std::string::npos);
+        CHECK(atomicWriteFile(g_ws + "/theirs", "x", 0600).ok && chown((g_ws + "/theirs").c_str(), 12345, 12345) == 0);
+        o.argv = {"sh", "-c", "echo more >> " + g_ws + "/theirs && chmod 640 " + g_ws + "/theirs && cat " + g_ws + "/theirs"};
+        r = spawn(o);
+        CHECK_EQ(r.out, std::string("xmore\n"));
+    }
+    rmRf(tmp);
+    return "";
+}
+
 TEST(sandbox_Child_DevNodes_Usable) {
     std::string e = setup();
     CHECK(e.empty());

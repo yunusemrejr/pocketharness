@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/capability.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -940,6 +941,26 @@ void childWarn(const char* msg) {
 
 }  // namespace
 
+// Capabilities exist only under --allow-root. A root tool process keeps those
+// that working on other users' files takes: what Docker gives a container,
+// without mknod. The others open doors around Landlock. CAP_PERFMON, for one,
+// lets it read the environment of every other process, API keys included.
+static bool dropCapabilities() {
+    constexpr uint64_t keep = 1ull << CAP_CHOWN | 1ull << CAP_DAC_OVERRIDE | 1ull << CAP_FOWNER | 1ull << CAP_FSETID |
+        1ull << CAP_KILL | 1ull << CAP_SETGID | 1ull << CAP_SETUID | 1ull << CAP_SETPCAP | 1ull << CAP_NET_BIND_SERVICE |
+        1ull << CAP_NET_RAW | 1ull << CAP_SYS_CHROOT | 1ull << CAP_SETFCAP | 1ull << CAP_AUDIT_WRITE;
+    __user_cap_header_struct self{_LINUX_CAPABILITY_VERSION_3, 0};
+    __user_cap_data_struct caps[2]{};
+    if (syscall(SYS_capget, &self, caps) != 0) return false;
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t kept = (uint32_t)(keep >> (32 * i));
+        caps[i].effective &= kept;
+        caps[i].permitted &= kept;
+        caps[i].inheritable &= kept;
+    }
+    return syscall(SYS_capset, &self, caps) == 0;  // NO_NEW_PRIVS keeps execve from restoring them
+}
+
 void childEnterSandbox(const ChildSpec& spec) {
     if (spec.unsafe) return;  // explicit escape hatch: no confinement
     if (spec.providerCurl) {
@@ -949,6 +970,10 @@ void childEnterSandbox(const ChildSpec& spec) {
         // (header file holds one redacted-shaped bearer) and no filesystem.
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
             childWarn("provider PR_SET_NO_NEW_PRIVS failed; refusing to run");
+            _exit(127);
+        }
+        if (!dropCapabilities()) {
+            childWarn("provider capability setup failed; refusing to run");
             _exit(127);
         }
         int ll = landlockConfine(spec, nullptr);
@@ -969,6 +994,10 @@ void childEnterSandbox(const ChildSpec& spec) {
     }
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         childWarn("PR_SET_NO_NEW_PRIVS failed; refusing to run");
+        _exit(127);
+    }
+    if (!dropCapabilities()) {
+        childWarn("capability setup failed; refusing to run");
         _exit(127);
     }
     int ll = landlockConfine(spec, nullptr);
