@@ -147,13 +147,16 @@ TEST(brain_Task_Policy_Scales_With_Risk_Uncertainty_And_Observed_Work) {
 TEST(brain_Quirks_Learned_From_400s_Persist) {
     std::string home = makeTempDir("pocket-brain");
     HomeGuard hg(home);
-    CHECK(quirkFromError("HTTP 400: reasoning_effort is not supported", true, "max_tokens") == "no_reasoning");
-    CHECK(quirkFromError("HTTP 400: reasoning_effort is not supported", false, "max_tokens") == "");
-    CHECK(quirkFromError("HTTP 400: Unrecognized field stream_options", false, "max_tokens") == "no_stream_usage");
-    CHECK(quirkFromError("HTTP 400: use max_completion_tokens instead", false, "max_tokens") == "max_completion_tokens");
-    CHECK(quirkFromError("HTTP 500: reasoning exploded", true, "max_tokens") == "");
-    CHECK(quirkFromError("HTTP 400: The `reasoning_content` in the thinking mode must be passed back to the API.", true,
-                         "max_tokens") == "thinking_off_once");
+    SentFeatures none, effort;
+    effort.reasoning = true;
+    effort.effort = "high";
+    CHECK(quirkFromError("HTTP 400: reasoning_effort is not supported", effort) == "no_reasoning");
+    CHECK(quirkFromError("HTTP 400: reasoning_effort is not supported", none) == "");
+    CHECK(quirkFromError("HTTP 400: Unrecognized field stream_options", none) == "no_stream_usage");
+    CHECK(quirkFromError("HTTP 400: use max_completion_tokens instead", none) == "max_completion_tokens");
+    CHECK(quirkFromError("HTTP 500: reasoning exploded", effort) == "");
+    CHECK(quirkFromError("HTTP 400: The `reasoning_content` in the thinking mode must be passed back to the API.", effort) ==
+          "thinking_off_once");
     brainNoteQuirk("p:m", "no_reasoning");
     brainNoteQuirk("p:m", "no_reasoning");  // idempotent
     CHECK(brainQuirks("p:m").size() == 1);
@@ -161,9 +164,61 @@ TEST(brain_Quirks_Learned_From_400s_Persist) {
     applyQuirk(o, "no_reasoning");
     applyQuirk(o, "no_stream_usage");
     CHECK(o.reasoning == "none" && !o.streamUsage);
+    CHECK(!applyQuirk(o, "no_reasoning"));  // changes nothing: a retry would fail the same way
+    CHECK(!applyQuirk(o, "quirk_from_a_newer_version"));
     brainNoteHealth("prov", false, 100);
     CHECK(brainHealth("prov") < 1 && brainHealth("unknown") == 1);
     rmRf(home);
+    return "";
+}
+
+TEST(brain_Quirks_Tell_A_Wrong_Level_From_A_Missing_Capability) {
+    SentFeatures s;
+    s.reasoning = true;
+    s.effort = "max";
+    // The levels that work are named: keep the knob, use those.
+    CHECK_EQ(quirkFromError("HTTP 400: Unsupported value: 'reasoning_effort' does not support 'max' with this model. "
+                            "Supported values are: 'low', 'medium', and 'high'.", s), std::string("efforts=low,medium,high"));
+    CHECK_EQ(quirkFromError("HTTP 400: reasoning_effort: invalid value 'max'", s), std::string("efforts=low,medium,high"));
+    // Naming the token limit is not naming a level.
+    s.effort = "high";
+    CHECK_EQ(quirkFromError("HTTP 400: Unrecognized argument reasoning_effort (max_tokens is fine)", s), std::string("no_reasoning"));
+    // Claude moved from a token budget to an effort; both directions correct themselves.
+    s.thinking = "enabled";
+    s.effort.clear();
+    CHECK_EQ(quirkFromError("HTTP 400: \"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\" "
+                            "and \"output_config.effort\" to control thinking behavior.", s), std::string("adaptive_thinking"));
+    s.thinking = "adaptive";
+    s.effort = "high";
+    CHECK_EQ(quirkFromError("HTTP 400: adaptive thinking is not supported on this model", s), std::string("budget_thinking"));
+    CHECK_EQ(quirkFromError("HTTP 400: This model does not support the effort parameter.", s), std::string("budget_thinking"));
+    ModelOptions o;
+    CHECK(applyQuirk(o, "adaptive_thinking") && o.reasoning == "adaptive");
+    CHECK(applyQuirk(o, "budget_thinking") && o.reasoning == "budget");
+    return "";
+}
+
+TEST(brain_Quirks_Never_Blame_The_Model_For_Its_History) {
+    SentFeatures s;
+    s.reasoning = s.replay = true;
+    s.thinking = "adaptive";
+    s.effort = "medium";
+    const std::string bound = "HTTP 400: messages.5.content.0: Invalid `signature` in `thinking` block. "
+                              "The block is bound to a different conversation.";
+    CHECK_EQ(quirkFromError(bound, s), std::string("drop_replay_once"));
+    CHECK_EQ(quirkFromError("HTTP 400: messages.3.content.1: `thinking` or `redacted_thinking` blocks in the latest "
+                            "assistant message cannot be modified.", s), std::string("drop_replay_once"));
+    CHECK_EQ(quirkFromError("HTTP 400: messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. "
+                            "When `thinking` is enabled, a final `assistant` message must start with a thinking block.", s),
+             std::string("thinking_off_once"));
+    // Cache markers are given up one step at a time.
+    s = {};
+    s.cacheMarks = s.cacheTtl = true;
+    CHECK_EQ(quirkFromError("HTTP 400: system.0.cache_control.ttl: Extra inputs are not permitted", s), std::string("no_cache_ttl"));
+    s.cacheTtl = false;
+    CHECK_EQ(quirkFromError("HTTP 422: messages.0.content.0.cache_control: unknown field", s), std::string("no_cache_marks"));
+    s.cacheMarks = false;
+    CHECK(quirkFromError("HTTP 422: messages.0.content.0.cache_control: unknown field", s).empty());
     return "";
 }
 
@@ -209,6 +264,10 @@ TEST(catalog_Parses_OpenRouter_And_Bare_Shapes) {
     CHECK(catalogLabel(or_[0]).find("think") != std::string::npos);
     auto bare = parseCatalog("together", R"([{"id":"m1","type":"chat","context_length":32768,"pricing":{"input":0.2,"output":0.6}},{"id":"e","type":"embedding"}])");
     CHECK(bare.size() == 1 && bare[0].outPrice == 0.6 && bare[0].reasoning == -1);
+    CHECK(bare[0].cacheReadPrice == -1);
+    auto cached = parseCatalog("openrouter", R"({"data":[{"id":"a/c","pricing":{"prompt":"0.000003","completion":"0.000015",
+        "input_cache_read":"0.0000003","input_cache_write":"0.00000375"}}]})");
+    CHECK(cached.size() == 1 && std::fabs(cached[0].cacheReadPrice - 0.3) < 1e-9 && std::fabs(cached[0].cacheWritePrice - 3.75) < 1e-9);
     return "";
 }
 

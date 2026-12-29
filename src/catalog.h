@@ -18,6 +18,7 @@ struct CatalogModel {
     std::string floor;   // mandatory reasoner: its lowest supported effort ("" = can be disabled)
     bool vision = false;
     double inPrice = -1, outPrice = -1;  // USD per 1M tokens, -1 unknown
+    double cacheReadPrice = -1, cacheWritePrice = -1;
 };
 
 // Parse one /models body (OpenAI {"data"}, Gemini {"models"}, bare arrays).
@@ -39,8 +40,8 @@ void catalogRefreshIfStale(const Config& cfg);
 // "provider:id  256k  $0.30/$1.20  think vision" for pickers.
 std::string catalogLabel(const CatalogModel& m);
 
-// Refine a resolved model from the catalog: live context (unless pinned in
-// config) and reasoning=none when the provider says the model can't think.
+// Refine a resolved model from the catalog: live context and prices (unless
+// set in config) and reasoning=none when the provider says it can't think.
 void catalogApply(const Config& cfg, ResolvedModel& m, std::atomic<bool>* cancel = nullptr);
 // Same, against an already-loaded catalog. Assigning a council re-reads and
 // re-parses the whole cache per model without this.

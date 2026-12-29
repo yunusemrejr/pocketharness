@@ -3,6 +3,7 @@
 
 #include <fcntl.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -16,6 +17,7 @@
 #include <optional>
 
 #include "brain.h"
+#include "catalog.h"
 #include "process.h"
 #include "sandbox.h"
 
@@ -30,60 +32,159 @@ json::Value toolCallToOpenAi(const ToolCall& tc) {
     json::Object o;
     o["id"] = json::Value(tc.id);
     o["type"] = json::Value("function");
-    o["function"] = json::Value(fn);
-    return json::Value(o);
-}
-
-bool isOpenRouter(const ResolvedModel& m) {
-    return m.provider.name == "openrouter";
+    o["function"] = json::Value(std::move(fn));
+    return json::Value(std::move(o));
 }
 
 // DeepSeek's own API (thinking toggle, mandatory reasoning replay).
 bool isDeepSeek(const ResolvedModel& m) {
-    return m.provider.name == "deepseek" || m.provider.baseUrl.find("api.deepseek.com") != std::string::npos;
+    return m.provider.name == "deepseek" || urlHostIs(m.provider.baseUrl, "api.deepseek.com");
+}
+
+// Google's own API signs the thoughts behind a tool call and rejects the
+// history when a signature does not come back.
+bool signsToolCalls(const ResolvedModel& m) {
+    return urlHostIs(m.provider.baseUrl, "googleapis.com") && toLower(m.model).find("gemini") != std::string::npos;
+}
+
+std::string modelKey(const ResolvedModel& m) { return m.provider.name + ":" + m.model; }
+
+// Endpoints that cache only what a cache_control block marks. Claude works
+// that way everywhere, and OpenRouter documents it for Alibaba's Qwen too.
+// Everyone else caches prefixes unasked, and a strict server may reject the
+// field, so it goes nowhere else unless the config says so.
+bool wantsCacheMarks(const ChatRequest& req) {
+    const ModelOptions& o = req.model.options;
+    if (!o.promptCache || !req.reusePrefix) return false;
+    if (o.explicitCache || req.model.provider.protocol == "anthropic") return true;
+    std::string id = toLower(req.model.model);
+    return isOpenRouter(req.model.provider) &&
+           (id.find("anthropic/") != std::string::npos || startsWith(id, "qwen/"));
+}
+
+json::Object textBlock(const std::string& text) {
+    json::Object o;
+    o["type"] = "text";
+    o["text"] = text;
+    return o;
+}
+
+json::Value cacheMark(const ModelOptions& o) {
+    json::Object mark{{"type", "ephemeral"}};
+    if (!o.cacheTtl.empty()) mark["ttl"] = o.cacheTtl;
+    return mark;
+}
+
+// Mark the end of the conversation: the next request finds this entry and pays
+// only for what was added since. The marker moves along; message content must
+// not change shape when it leaves, so callers build blocks for every message.
+// Empty text cannot carry a marker, and neither can a thinking block.
+void markConversationEnd(json::Array& messages, const json::Value& mark) {
+    for (auto m = messages.rbegin(); m != messages.rend(); ++m) {
+        auto content = m->asObj().find("content");
+        if (content == m->asObj().end() || !content->second.isArr()) continue;
+        auto& blocks = content->second.asArr();
+        for (auto b = blocks.rbegin(); b != blocks.rend(); ++b) {
+            const std::string& type = b->at("type").asStr();
+            if (type == "thinking" || type == "redacted_thinking" || type == "image_url" ||
+                (type == "text" && b->at("text").asStr().empty()))
+                continue;
+            b->asObj()["cache_control"] = mark;
+            return;
+        }
+    }
+}
+
+// The level to send when an endpoint only takes some of them: the highest one
+// it accepts that is no higher than asked, else its lowest.
+std::string wireEffort(const ModelOptions& o, const std::string& level) {
+    static const std::vector<std::string> kLevels = {"none", "minimal", "low", "medium", "high", "xhigh", "max"};
+    const std::string accepted = "," + o.efforts + ",";
+    auto takes = [&](const std::string& l) { return accepted.find("," + l + ",") != std::string::npos; };
+    auto asked = std::find(kLevels.begin(), kLevels.end(), level);
+    if (o.efforts.empty() || asked == kLevels.end()) return level;
+    for (auto l = asked + 1; l != kLevels.begin();) if (takes(*--l)) return *l;
+    for (auto l = asked; l != kLevels.end(); ++l) if (takes(*l)) return *l;
+    return level;
+}
+
+// Extra fields from the user's config win over everything pocket chose.
+json::Value finishBody(json::Object body, const ModelOptions& o) {
+    json::Value v(std::move(body));
+    if (o.body.isObj()) json::mergePatch(v, o.body);
+    return v;
+}
+
+json::Value toolSchema(const ToolDef& t) {
+    auto schema = json::parse(t.paramsJson);
+    return schema.ok ? std::move(schema.value) : json::Value(json::obj());
 }
 
 // Shared usage-block reader (streaming deltas and full responses alike).
 // Reads exactly what the provider reported; absent fields stay -1.
-void readUsage(const json::Value& u, long& in, long& out, long& hit, long& miss, double& cost) {
+void readUsage(const json::Value& u, Usage& r) {
     if (!u.isObj()) return;
     auto count = [](const json::Value& v, long fallback) {
         double n = v.asNum(-1);
         return n >= 0 && n <= 1000000000 && n == std::floor(n) ? (long)n : fallback;
     };
-    if (u.has("prompt_tokens")) in = count(u.at("prompt_tokens"), in);
-    if (u.has("completion_tokens")) out = count(u.at("completion_tokens"), out);
-    if (u.has("prompt_cache_hit_tokens")) hit = count(u.at("prompt_cache_hit_tokens"), hit);
-    if (u.has("prompt_cache_miss_tokens")) miss = count(u.at("prompt_cache_miss_tokens"), miss);
-    const auto& det = u.at("prompt_tokens_details");
-    if (det.isObj() && det.has("cached_tokens"))
-        hit = count(det.at("cached_tokens"), hit);
-    const auto& inputDetails = u.at("input_tokens_details");
-    if (inputDetails.isObj() && inputDetails.has("cached_tokens"))
-        hit = count(inputDetails.at("cached_tokens"), hit);
-    if (u.has("input_tokens")) {
+    auto take = [&](const json::Value& from, const char* key, long& dst) {
+        if (from.has(key)) dst = count(from.at(key), dst);
+    };
+    take(u, "prompt_tokens", r.inTokens);
+    take(u, "completion_tokens", r.outTokens);
+    take(u, "cached_tokens", r.cacheHit);  // Moonshot
+    take(u, "prompt_cache_hit_tokens", r.cacheHit);  // DeepSeek
+    take(u, "prompt_cache_miss_tokens", r.cacheMiss);
+    for (const char* details : {"prompt_tokens_details", "input_tokens_details"}) {
+        take(u.at(details), "cached_tokens", r.cacheHit);
+        take(u.at(details), "cache_write_tokens", r.cacheWrite);
+    }
+    if (u.has("input_tokens")) {  // Anthropic counts the cached parts separately
         long fresh = count(u.at("input_tokens"), -1);
         long created = count(u.at("cache_creation_input_tokens"), u.has("cache_creation_input_tokens") ? -1 : 0);
         long cached = count(u.at("cache_read_input_tokens"), u.has("cache_read_input_tokens") ? -1 : 0);
-        if (fresh >= 0 && created >= 0 && cached >= 0) in = fresh + created + cached;
-        if (u.has("cache_read_input_tokens")) hit = cached;
+        if (fresh >= 0 && created >= 0 && cached >= 0) r.inTokens = fresh + created + cached;
+        if (u.has("cache_read_input_tokens")) r.cacheHit = cached;
+        if (u.has("cache_creation_input_tokens")) r.cacheWrite = created;
     }
-    if (u.has("output_tokens")) out = count(u.at("output_tokens"), out);
-    if (hit >= 0 && in >= hit && !u.has("prompt_cache_miss_tokens")) miss = in - hit;
+    take(u, "output_tokens", r.outTokens);
+    if (r.cacheHit >= 0 && r.inTokens >= r.cacheHit && !u.has("prompt_cache_miss_tokens"))
+        r.cacheMiss = r.inTokens - r.cacheHit;
     if (u.has("cost") && u.at("cost").isNum()) {
         double reported = u.at("cost").asNum(-1);
-        if (std::isfinite(reported) && reported >= 0) cost = reported;
+        if (std::isfinite(reported) && reported >= 0) r.cost = reported;
     }
-}
-
-bool replayMatches(const ChatMessage& m, const ResolvedModel& model) {
-    return m.replay.at("model").asStr() == model.provider.name + ":" + model.model;
 }
 
 long streamIndex(const json::Value& v, long fallback = 0) {
     if (v.isNull()) return fallback;
     double n = v.asNum(-1);
     return n >= 0 && n < 64 && n == std::floor(n) ? (long)n : -1;
+}
+
+// Append to a string member in place: rebuilding it for every delta makes a
+// long thinking block cost quadratic time.
+void appendTo(json::Object& o, const char* key, const std::string& more) {
+    auto& v = o[key];
+    if (!v.isStr()) v = std::string();
+    std::get<std::string>(v.data) += more;
+}
+
+// Message content is a string, or a list of typed parts (Mistral sends its
+// thinking as one of them).
+void readContent(const json::Value& c, std::string& text, std::string& reasoning) {
+    if (c.isStr()) { text += c.asStr(); return; }
+    for (const auto& part : c.asArr()) {
+        if (part.at("type").asStr() == "thinking") readContent(part.at("thinking"), reasoning, reasoning);
+        else text += part.at("text").asStr();
+    }
+}
+
+// Why a request was declined: {"category": "cyber", "explanation": "..."}.
+std::string refusalDetail(const json::Value& details) {
+    std::string category = details.at("category").asStr(), why = details.at("explanation").asStr();
+    return category + (category.empty() || why.empty() ? "" : ": ") + why;
 }
 
 std::vector<std::string> providerEnv(const std::string& stage) {
@@ -97,109 +198,172 @@ std::vector<std::string> providerEnv(const std::string& stage) {
 
 }  // namespace
 
-json::Value buildOpenAiBody(const ChatRequest& req) {
+double listCost(const ModelOptions& p, const Usage& u) {
+    if (p.inPrice < 0 || p.outPrice < 0 || u.inTokens < 0) return -1;
+    const long hit = std::clamp(u.cacheHit, 0L, u.inTokens);
+    const long written = std::clamp(u.cacheWrite, 0L, u.inTokens - hit);
+    const double read = p.cacheReadPrice >= 0 ? p.cacheReadPrice : p.inPrice / 4;
+    const double write = p.cacheWritePrice >= 0 ? p.cacheWritePrice : p.inPrice * (p.cacheTtl.empty() ? 1.25 : 2);
+    return ((double)(u.inTokens - hit - written) * p.inPrice + (double)hit * read + (double)written * write +
+            (double)std::max(0L, u.outTokens) * p.outPrice) / 1e6;
+}
+
+ClaudeTraits claudeTraits(const std::string& modelId) {
+    ClaudeTraits t;
+    std::string id = toLower(modelId);
+    size_t at = id.find("claude");
+    if (at == std::string::npos) return t;
+    t.claude = true;
+    // claude-opus-4-7, claude-3-5-sonnet-20241022, anthropic/claude-opus-4.7,
+    // us.anthropic.claude-opus-4-7-v1:0, claude-haiku-4-5@20251001: the version
+    // is the first number and the one right after it. Longer numbers are dates.
+    std::string family;
+    long version[2] = {-1, 0};
+    int have = 0;
+    bool open = true;  // the minor version must follow the major directly
+    for (size_t i = at; i < id.size();) {
+        size_t end = i;
+        while (end < id.size() && isalnum((unsigned char)id[end])) ++end;
+        std::string word = id.substr(i, end - i);
+        bool number = !word.empty() && word.size() <= 2 && word.find_first_not_of("0123456789") == std::string::npos;
+        if (number && open && have < 2) version[have++] = std::stol(word);
+        else if (have) open = false;
+        for (const char* known : {"opus", "sonnet", "haiku", "fable", "mythos"})
+            if (word == known) family = known;
+        i = end + 1;
+    }
+    long v = have ? version[0] * 100 + version[1] : 9999;
+    const bool fable = family == "fable" || family == "mythos";
+    t.effort = v >= 406;
+    t.xhigh = v >= 407;
+    t.thinksUnasked = v >= 500;
+    t.canDisable = (family == "opus" && v == 500) || (family == "sonnet" && v == 500) || (family == "haiku" && v == 505);
+    t.bindsReplay = v >= (fable ? 501 : 505);
+    return t;
+}
+
+bool effortKeysCache(const ResolvedModel& m) {
+    // Documented: Claude keys its message cache on thinking and effort, OpenAI
+    // renders the effort into the prompt, and so does the open gpt-oss format.
+    if (claudeTraits(m.model).claude || m.provider.protocol == "codex" || isOpenAi(m.provider)) return true;
+    std::string id = toLower(m.model);
+    if (startsWith(id, "openai/") || id.find("gpt-oss") != std::string::npos) return true;
+    for (const auto& q : brainQuirks(modelKey(m)))
+        if (q == "effort_keys_cache") return true;
+    return false;
+}
+
+json::Value buildOpenAiBody(const ChatRequest& req, bool withSystem) {
+    const ModelOptions& opt = req.model.options;
+    const bool openRouter = isOpenRouter(req.model.provider), deepSeek = isDeepSeek(req.model);
+    const bool marks = wantsCacheMarks(req), signed_ = signsToolCalls(req.model);
+    const std::string self = modelKey(req.model);
+    auto content = [&](const std::string& text) {
+        if (!marks) return json::Value(text);
+        json::Array blocks;
+        blocks.push_back(textBlock(text));
+        return json::Value(std::move(blocks));
+    };
     json::Object b;
     b["model"] = json::Value(req.model.model);
     json::Array msgs;
+    msgs.reserve(req.messages.size() + 1);
+    if (withSystem && !req.system.empty()) {
+        json::Object o;
+        o["role"] = "system";
+        o["content"] = content(req.system);
+        if (marks) o["content"].asArr()[0].asObj()["cache_control"] = cacheMark(opt);
+        msgs.push_back(std::move(o));
+    }
     for (const auto& m : req.messages) {
         json::Object o;
-        if (m.role == "tool") {
-            o["role"] = json::Value("tool");
-            o["tool_call_id"] = json::Value(m.toolCallId);
+        o["role"] = json::Value(m.role);
+        if (m.role == "tool") o["tool_call_id"] = json::Value(m.toolCallId);
+        if (m.role == "assistant") {
             o["content"] = json::Value(m.content);
-        } else if (m.role == "assistant" && !m.toolCalls.empty()) {
-            o["role"] = json::Value("assistant");
-            o["content"] = json::Value(m.content);
-            json::Array tcs;
-            for (const auto& tc : m.toolCalls) tcs.push_back(toolCallToOpenAi(tc));
-            o["tool_calls"] = json::Value(tcs);
-        } else if (m.role == "user" && !m.images.empty()) {
-            o["role"] = json::Value("user");
-            json::Array parts;
-            json::Object t;
-            t["type"] = json::Value("text");
-            t["text"] = json::Value(m.content);
-            parts.push_back(json::Value(t));
-            for (const auto& img : m.images) {
-                json::Object u;
-                u["url"] = json::Value("data:" + img.mime + ";base64," + img.b64);
-                json::Object p;
-                p["type"] = json::Value("image_url");
-                p["image_url"] = json::Value(u);
-                parts.push_back(json::Value(p));
+            const bool own = !req.dropReplay && m.replay.at("model").asStr() == self;
+            if (!m.toolCalls.empty()) {
+                json::Array tcs;
+                for (const auto& tc : m.toolCalls) {
+                    tcs.push_back(toolCallToOpenAi(tc));
+                    const auto& extra = m.replay.at("tool_extra").at(tc.id);
+                    if (own && !extra.isNull()) tcs.back().asObj()["extra_content"] = extra;
+                }
+                // Calls another model made have no signature; this value, which
+                // Google's own CLI sends, says so.
+                if (signed_ && !tcs[0].has("extra_content"))
+                    tcs[0].asObj()["extra_content"] = json::Object{{"google", json::Object{
+                        {"thought_signature", "skip_thought_signature_validator"}}}};
+                o["tool_calls"] = json::Value(std::move(tcs));
             }
-            o["content"] = json::Value(parts);
+            if (own)
+                for (const char* key : {"reasoning_content", "reasoning_details"})
+                    if (m.replay.has(key)) o[key] = m.replay.at(key);
+            // DeepSeek thinking mode rejects any assistant turn replayed without
+            // reasoning_content (fallback-model or thinking-off turns); empty is accepted.
+            if (deepSeek && !o.count("reasoning_content")) o["reasoning_content"] = json::Value("");
+        } else if (m.role == "user" && !m.images.empty()) {
+            json::Array parts;
+            parts.push_back(textBlock(m.content));
+            for (const auto& img : m.images) {
+                std::string url;
+                url.reserve(img.mime.size() + img.b64.size() + 16);
+                url.append("data:").append(img.mime).append(";base64,").append(img.b64);
+                json::Object u, p;
+                u["url"] = json::Value(std::move(url));
+                p["type"] = "image_url";
+                p["image_url"] = json::Value(std::move(u));
+                parts.push_back(std::move(p));
+            }
+            o["content"] = json::Value(std::move(parts));
         } else {
-            o["role"] = json::Value(m.role);
-            o["content"] = json::Value(m.content);
+            o["content"] = content(m.content);
         }
-        if (m.role == "assistant" && replayMatches(m, req.model)) {
-            for (const char* key : {"reasoning_content", "reasoning_details"})
-                if (m.replay.has(key)) o[key] = m.replay.at(key);
-        }
-        // DeepSeek thinking mode rejects any assistant turn replayed without
-        // reasoning_content (fallback-model or thinking-off turns); empty is accepted.
-        if (m.role == "assistant" && isDeepSeek(req.model) && !o.count("reasoning_content"))
-            o["reasoning_content"] = json::Value("");
-        msgs.push_back(json::Value(o));
+        msgs.push_back(std::move(o));
     }
-    b["messages"] = json::Value(msgs);
+    if (marks) markConversationEnd(msgs, cacheMark(opt));
+    b["messages"] = json::Value(std::move(msgs));
     if (!req.tools.empty()) {
         json::Array tools;
         for (const auto& t : req.tools) {
-            json::Object fn;
+            json::Object fn, o;
             fn["name"] = json::Value(t.name);
             fn["description"] = json::Value(t.description);
-            auto schema = json::parse(t.paramsJson);
-            fn["parameters"] =
-                json::Value(schema.ok ? schema.value : json::Value(json::obj()));
-            json::Object o;
-            o["type"] = json::Value("function");
-            o["function"] = json::Value(fn);
-            tools.push_back(json::Value(o));
+            fn["parameters"] = toolSchema(t);
+            o["type"] = "function";
+            o["function"] = json::Value(std::move(fn));
+            tools.push_back(std::move(o));
         }
-        b["tools"] = json::Value(tools);
+        b["tools"] = json::Value(std::move(tools));
     }
     b["stream"] = json::Value(req.stream);
-    if (req.stream && req.model.options.streamUsage) {
-        json::Object so;
-        so["include_usage"] = json::Value(true);
-        b["stream_options"] = json::Value(so);
+    if (req.stream && opt.streamUsage) b["stream_options"] = json::Object{{"include_usage", true}};
+    b[opt.tokenParameter] = json::Value(req.maxTokens);
+    // Reasoning knob only when explicitly requested (compat with strict
+    // servers). Where silence means "think at the default effort", "off" has
+    // to be said: OpenRouter turns reasoning off or takes a mandatory
+    // reasoner's lowest effort, OpenAI has the level "none".
+    const bool off = req.thinking == "off" || req.thinking == "none";
+    if (opt.reasoning == "none" || req.thinking == "auto") {
+    } else if (openRouter) {
+        if (off && !opt.thinkOff.empty())
+            b["reasoning"] = opt.thinkOff == "disable" ? json::Object{{"enabled", false}} : json::Object{{"effort", opt.thinkOff}};
+        else if (req.thinking != "off") b["reasoning"] = json::Object{{"effort", wireEffort(opt, req.thinking)}};
+    } else if (req.thinking != "off" || isOpenAi(req.model.provider)) {
+        b["reasoning_effort"] = wireEffort(opt, off ? "none" : req.thinking);
     }
-    b[req.model.options.tokenParameter] = json::Value(req.maxTokens);
-    // Reasoning knob only when explicitly requested (compat with strict servers).
-    if (req.model.options.reasoning != "none" && req.thinking != "off" && req.thinking != "auto") {
-        std::string effort = req.thinking;
-        if (isOpenRouter(req.model))
-            b["reasoning"] = json::Object{{"effort", effort}};
-        else b["reasoning_effort"] = effort;
-    }
-    // OpenRouter reasons at the model default when no knob is sent, so "off"
-    // is explicit; mandatory reasoners get their lowest effort instead.
-    const std::string& off = req.model.options.thinkOff;
-    if (isOpenRouter(req.model) && req.model.options.reasoning != "none" && !off.empty() &&
-        (req.thinking == "off" || req.thinking == "none"))
-        b["reasoning"] = off == "disable" ? json::Object{{"enabled", false}} : json::Object{{"effort", off}};
     // DeepSeek thinks by default, so "none" must be sent as an explicit disable.
-    bool deepseekOff = req.model.options.reasoning == "none" || req.thinking == "off" || req.thinking == "none";
-    if (isDeepSeek(req.model) && (deepseekOff || req.thinking != "auto"))
-        b["thinking"] = json::Object{{"type", deepseekOff ? "disabled" : "enabled"}};
-    if (req.model.provider.name == "openai" && req.model.options.promptCache && !req.sessionTag.empty())
-        b["prompt_cache_key"] = req.sessionTag;
+    const bool silent = off || opt.reasoning == "none";
+    if (deepSeek && (silent || req.thinking != "auto"))
+        b["thinking"] = json::Object{{"type", silent ? "disabled" : "enabled"}};
     // OpenRouter provider routing, e.g. model "hy4-preview@deepinfra".
-    if (!req.model.routing.empty() && req.model.routing != "auto" && isOpenRouter(req.model)) {
-        json::Array order;
-        order.push_back(json::Value(req.model.routing));
-        json::Object prov;
-        prov["order"] = json::Value(order);
-        prov["allow_fallbacks"] = json::Value(false);
-        b["provider"] = json::Value(prov);
-    }
-    // OpenRouter sticky session: same ID every request in this Pocket session
-    // so follow-ups route to the endpoint holding the warm prompt cache.
-    if (!req.sessionTag.empty() && isOpenRouter(req.model))
-        b["session_id"] = json::Value(req.sessionTag);
-    return json::Value(b);
+    if (!req.model.routing.empty() && req.model.routing != "auto" && openRouter)
+        b["provider"] = json::Object{{"order", json::Array{req.model.routing}}, {"allow_fallbacks", false}};
+    // One stable id per Pocket session keeps follow-ups on the machine that
+    // holds the warm cache. A header pin is added with the other headers.
+    const std::string pin = opt.promptCache ? sessionKeyOf(req.model.provider) : "";
+    if (!pin.empty() && !startsWith(pin, "header:") && !req.sessionTag.empty()) b[pin] = json::Value(req.sessionTag);
+    return finishBody(std::move(b), opt);
 }
 
 std::string repairToolArgs(const std::string& raw, std::string* why) {
@@ -246,142 +410,231 @@ std::string repairToolArgs(const std::string& raw, std::string* why) {
 }
 
 json::Value buildAnthropicBody(const ChatRequest& req) {
+    const ModelOptions& opt = req.model.options;
+    const bool marks = wantsCacheMarks(req);
+    const std::string self = modelKey(req.model);
     json::Object b;
     b["model"] = json::Value(req.model.model);
     b["max_tokens"] = json::Value((double)req.maxTokens);
-    if (!req.system.empty()) b["system"] = json::Value(req.system);
-    if (req.model.options.promptCache) b["cache_control"] = json::Object{{"type", "ephemeral"}};
-    json::Array msgs;
-    for (const auto& m : req.messages) {
-        json::Object o;
-        if (m.role == "tool") {
-            o["role"] = json::Value("user");
+    if (!req.system.empty()) {
+        // Tools render before the system prompt, so this marker covers both. It
+        // stays a hit when the conversation is compacted or a new one starts.
+        if (marks) {
+            json::Object block = textBlock(req.system);
+            block["cache_control"] = cacheMark(opt);
             json::Array blocks;
+            blocks.push_back(std::move(block));
+            b["system"] = json::Value(std::move(blocks));
+        } else b["system"] = json::Value(req.system);
+    }
+    json::Array msgs;
+    msgs.reserve(req.messages.size());
+    for (const auto& m : req.messages) {
+        json::Array blocks;
+        if (m.role == "tool") {
             json::Object tr;
-            tr["type"] = json::Value("tool_result");
+            tr["type"] = "tool_result";
             tr["tool_use_id"] = json::Value(m.toolCallId);
             tr["content"] = json::Value(m.content);
-            blocks.push_back(json::Value(tr));
-            o["content"] = json::Value(blocks);
-        } else if (m.role == "assistant") {
-            o["role"] = json::Value("assistant");
-            json::Array blocks;
-            if (replayMatches(m, req.model))
-                for (const auto& block : m.replay.at("thinking").asArr()) blocks.push_back(block);
-            if (!m.content.empty()) {
-                json::Object t;
-                t["type"] = json::Value("text");
-                t["text"] = json::Value(m.content);
-                blocks.push_back(json::Value(t));
+            // All results from one tool batch belong in the immediately following
+            // user message, not a series of separate user messages.
+            if (!msgs.empty() && msgs.back().at("role").asStr() == "user" &&
+                msgs.back().at("content").at(0).at("type").asStr() == "tool_result") {
+                msgs.back().asObj()["content"].asArr().push_back(std::move(tr));
+                continue;
             }
+            blocks.push_back(std::move(tr));
+        } else if (m.role == "assistant") {
+            if (!req.dropReplay && m.replay.at("model").asStr() == self)
+                for (const auto& block : m.replay.at("thinking").asArr()) blocks.push_back(block);
+            if (!m.content.empty()) blocks.push_back(textBlock(m.content));
             for (const auto& tc : m.toolCalls) {
                 json::Object tu;
-                tu["type"] = json::Value("tool_use");
+                tu["type"] = "tool_use";
                 tu["id"] = json::Value(tc.id);
                 tu["name"] = json::Value(tc.name);
                 auto args = json::parse(tc.argsJson.empty() ? "{}" : tc.argsJson);
-                tu["input"] = args.ok ? args.value : json::Value(json::obj());
-                blocks.push_back(json::Value(tu));
+                tu["input"] = args.ok ? std::move(args.value) : json::Value(json::obj());
+                blocks.push_back(std::move(tu));
             }
-            o["content"] = json::Value(blocks);
-        } else if (m.role == "user" && !m.images.empty()) {
-            o["role"] = json::Value("user");
-            json::Array blocks;
-            json::Object t;
-            t["type"] = json::Value("text");
-            t["text"] = json::Value(m.content);
-            blocks.push_back(json::Value(t));
+        } else {
+            if (!m.content.empty() || m.images.empty()) blocks.push_back(textBlock(m.content));
             for (const auto& img : m.images) {
-                json::Object src;
-                src["type"] = json::Value("base64");
+                json::Object src, image;
+                src["type"] = "base64";
                 src["media_type"] = json::Value(img.mime);
                 src["data"] = json::Value(img.b64);
-                json::Object b;
-                b["type"] = json::Value("image");
-                b["source"] = json::Value(src);
-                blocks.push_back(json::Value(b));
+                image["type"] = "image";
+                image["source"] = json::Value(std::move(src));
+                blocks.push_back(std::move(image));
             }
-            o["content"] = json::Value(blocks);
-        } else {
-            o["role"] = json::Value(m.role == "system" ? "user" : m.role);
-            o["content"] = json::Value(m.content);
         }
-        // All results from one tool batch belong in the immediately following
-        // user message, not a series of separate user messages.
-        if (m.role == "tool" && !msgs.empty() && msgs.back().at("role").asStr() == "user" &&
-            msgs.back().at("content").isArr() &&
-            msgs.back().at("content").at(0).at("type").asStr() == "tool_result") {
-            auto& dst = msgs.back().asObj()["content"].asArr();
-            for (const auto& block : o["content"].asArr()) dst.push_back(block);
-        } else msgs.push_back(json::Value(o));
+        json::Object o;
+        o["role"] = m.role == "assistant" ? "assistant" : "user";
+        o["content"] = json::Value(std::move(blocks));
+        msgs.push_back(std::move(o));
     }
-    b["messages"] = json::Value(msgs);
+    if (marks) markConversationEnd(msgs, cacheMark(opt));
+    b["messages"] = json::Value(std::move(msgs));
     if (!req.tools.empty()) {
         json::Array tools;
         for (const auto& t : req.tools) {
             json::Object o;
             o["name"] = json::Value(t.name);
             o["description"] = json::Value(t.description);
-            auto schema = json::parse(t.paramsJson);
-            o["input_schema"] =
-                schema.ok ? schema.value : json::Value(json::obj());
-            tools.push_back(json::Value(o));
+            o["input_schema"] = toolSchema(t);
+            tools.push_back(std::move(o));
         }
-        b["tools"] = json::Value(tools);
+        b["tools"] = json::Value(std::move(tools));
     }
     b["stream"] = json::Value(req.stream);
-    if (req.model.options.reasoning != "none" && req.thinking != "off" &&
-        req.thinking != "none" && req.thinking != "auto") {
-        if (req.model.options.reasoning == "adaptive") {
-            b["thinking"] = json::Object{{"type", "adaptive"}};
-            std::string effort = req.thinking == "minimal" ? "low" : req.thinking;
-            if (effort == "xhigh") effort = "high";
-            b["output_config"] = json::Object{{"effort", effort}};
-        } else if (req.maxTokens > 1024) {
-            long budget = req.thinking == "minimal" ? 1024 : req.thinking == "low" ? 2048 :
-                          req.thinking == "medium" ? 8000 : req.thinking == "high" ? 16000 : 32000;
-            budget = std::min(budget, std::max(1024L, req.maxTokens * 3 / 4));
-            b["thinking"] = json::Object{{"type", "enabled"}, {"budget_tokens", budget}};
-        }
+    const ClaudeTraits claude = claudeTraits(req.model.model);
+    const bool off = req.thinking == "off" || req.thinking == "none";
+    if (opt.reasoning == "none" || req.thinking == "auto") {
+        // Nothing asked for: the endpoint's own default applies.
+    } else if (off) {
+        // Silence means "think at the default effort" to newer Claude models.
+        if (claude.thinksUnasked && claude.canDisable) b["thinking"] = json::Object{{"type", "disabled"}};
+        else if (claude.thinksUnasked) b["output_config"] = json::Object{{"effort", "low"}};
+    } else if (opt.reasoning == "adaptive" || (opt.reasoning != "budget" && claude.effort)) {
+        json::Object thinking{{"type", "adaptive"}};
+        if (claude.xhigh) thinking["display"] = "summarized";  // these stream empty thinking by default
+        b["thinking"] = json::Value(std::move(thinking));
+        std::string effort = req.thinking == "minimal" ? "low" : req.thinking;
+        if (effort == "xhigh" && !claude.xhigh) effort = "high";
+        b["output_config"] = json::Object{{"effort", wireEffort(opt, effort)}};
+    } else if (req.maxTokens > 1024) {
+        long budget = req.thinking == "minimal" ? 1024 : req.thinking == "low" ? 2048 :
+                      req.thinking == "medium" ? 8000 : req.thinking == "high" ? 16000 : 32000;
+        budget = std::min(budget, std::max(1024L, req.maxTokens * 3 / 4));
+        b["thinking"] = json::Object{{"type", "enabled"}, {"budget_tokens", budget}};
     }
-    return json::Value(b);
+    return finishBody(std::move(b), opt);
 }
 
 json::Value buildCodexBody(const ChatRequest& req) {
+    const std::string self = modelKey(req.model);
+    auto item = [](const char* type, const char* role, json::Array content) {
+        json::Object o;
+        o["type"] = type;
+        o["role"] = role;
+        o["content"] = json::Value(std::move(content));
+        return o;
+    };
+    auto text = [](const char* type, const std::string& value) {
+        json::Object o;
+        o["type"] = type;
+        o["text"] = json::Value(value);
+        json::Array parts;
+        parts.push_back(std::move(o));
+        return parts;
+    };
     json::Array input;
     for (const auto& m : req.messages) {
         if (m.role == "tool") {
-            input.push_back(json::Object{{"type", "function_call_output"}, {"call_id", m.toolCallId}, {"output", m.content}});
+            json::Object o;
+            o["type"] = "function_call_output";
+            o["call_id"] = json::Value(m.toolCallId);
+            o["output"] = json::Value(m.content);
+            input.push_back(std::move(o));
         } else if (m.role == "assistant") {
-            if (replayMatches(m, req.model))
-                for (const auto& item : m.replay.at("items").asArr()) input.push_back(item);
-            if (!m.content.empty())
-                input.push_back(json::Object{{"type", "message"}, {"role", "assistant"},
-                                             {"content", json::Array{json::Object{{"type", "output_text"}, {"text", m.content}}}}});
+            if (!req.dropReplay && m.replay.at("model").asStr() == self)
+                for (const auto& stored : m.replay.at("items").asArr()) input.push_back(stored);
+            if (!m.content.empty()) input.push_back(item("message", "assistant", text("output_text", m.content)));
             for (const auto& tc : m.toolCalls)
                 input.push_back(json::Object{{"type", "function_call"}, {"call_id", tc.id}, {"name", tc.name},
                                              {"arguments", tc.argsJson.empty() ? "{}" : tc.argsJson}});
         } else {
-            json::Array parts{json::Object{{"type", "input_text"}, {"text", m.content}}};
-            for (const auto& img : m.images)
-                parts.push_back(json::Object{{"type", "input_image"}, {"image_url", "data:" + img.mime + ";base64," + img.b64}});
-            input.push_back(json::Object{{"type", "message"}, {"role", "user"}, {"content", parts}});
+            json::Array parts = text("input_text", m.content);
+            for (const auto& img : m.images) {
+                json::Object o;
+                o["type"] = "input_image";
+                o["image_url"] = json::Value("data:" + img.mime + ";base64," + img.b64);
+                parts.push_back(std::move(o));
+            }
+            input.push_back(item("message", "user", std::move(parts)));
         }
     }
     json::Array tools;
-    for (const auto& t : req.tools) {
-        auto schema = json::parse(t.paramsJson);
+    for (const auto& t : req.tools)
         tools.push_back(json::Object{{"type", "function"}, {"name", t.name}, {"description", t.description},
-                                     {"parameters", schema.ok ? schema.value : json::Value(json::obj())}});
-    }
+                                     {"parameters", toolSchema(t)}});
     json::Object b{{"model", req.model.model}, {"instructions", req.system.empty() ? "You are a helpful assistant." : req.system},
-                   {"input", input}, {"tools", tools}, {"tool_choice", "auto"}, {"parallel_tool_calls", true},
+                   {"tool_choice", "auto"}, {"parallel_tool_calls", true},
                    {"stream", true}, {"store", false}, {"include", json::Array{"reasoning.encrypted_content"}},
                    {"text", json::Object{{"verbosity", "low"}}}};
+    b["input"] = json::Value(std::move(input));
+    b["tools"] = json::Value(std::move(tools));
     if (!req.sessionTag.empty()) b["prompt_cache_key"] = req.sessionTag;
     if (req.model.options.reasoning != "none" && req.thinking != "auto" && req.thinking != "off")
-        b["reasoning"] = json::Object{{"effort", req.thinking == "max" ? "xhigh" : req.thinking}, {"summary", "auto"}};
-    return json::Value(b);
+        b["reasoning"] = json::Object{{"effort", wireEffort(req.model.options, req.thinking == "max" ? "xhigh" : req.thinking)},
+                                      {"summary", "auto"}};
+    return finishBody(std::move(b), req.model.options);
+}
+
+// ---------------------------------------------------------------------------
+// Errors, in the provider's words.
+// ---------------------------------------------------------------------------
+std::string wireError(const json::Value& v) {
+    if (v.isArr()) return wireError(v.at((size_t)0));  // Gemini wraps its error object in a list
+    const auto& e = v.at("error");
+    if (e.isNull() || (e.isBool() && !e.asBool()) || (e.isObj() && e.size() == 0)) return "";
+    std::string msg = e.isStr() ? e.asStr() : e.at("message").asStr();
+    // A gateway's own text is often just "Provider returned error"; what the
+    // upstream said, which is the actionable part, sits in the metadata.
+    const auto& meta = e.at("metadata");
+    std::string raw = trim(meta.at("raw").asStr());
+    if (auto inner = json::parseWire(raw); inner.ok)
+        if (std::string text = wireError(inner.value); !text.empty()) raw = text;
+    if (!raw.empty() && msg.find(raw) == std::string::npos) {
+        std::string who = meta.at("provider_name").asStr();
+        msg += (msg.empty() ? "" : " ") + ("(" + (who.empty() ? "upstream" : who) + ": " + raw.substr(0, 400) + ")");
+    }
+    return msg.empty() ? json::stringify(e).substr(0, 400) : msg;
+}
+
+bool isContextOverflow(const std::string& err) {
+    std::string e = toLower(err);
+    if (startsWith(e, "http ")) {
+        // 413 is the size of the request itself. Other statuses (429 above
+        // all, which also speaks of "too many tokens") are different problems.
+        if (startsWith(e, "http 413")) return true;
+        if (!startsWith(e, "http 400") && !startsWith(e, "http 422") && !startsWith(e, "http 500")) return false;
+    }
+    for (const char* k : {"context length", "context window", "context_length", "context_window", "context size",
+                          "context limit", "prompt is too long", "prompt too long", "prompt length", "input is too long",
+                          "input token count", "exceeded model token limit", "exceeds max length", "reduce the length"})
+        if (e.find(k) != std::string::npos) return true;
+    return false;
+}
+
+long contextLimitFromError(const std::string& err) {
+    std::string e = toLower(err);
+    e.erase(std::remove(e.begin(), e.end(), ','), e.end());  // "131,072 tokens"
+    auto plausible = [](const std::string& digits) {
+        long n = digits.empty() || digits.size() > 8 ? -1 : std::stol(digits);
+        return n >= 1024 && n <= 10000000 ? n : -1L;
+    };
+    auto digitsAt = [&](size_t at) {
+        size_t end = at;
+        while (end < e.size() && isdigit((unsigned char)e[end])) ++end;
+        return e.substr(at, end - at);
+    };
+    // "prompt is too long: 208310 tokens > 200000 maximum", "... 190000 + 21333
+    // > 200000", "maximum context length is 131072 tokens", and relatives.
+    for (const char* before : {"context length is ", "context length of ", "prompt length is ", "context window of ",
+                               "context size (", "tokens allowed (", "model token limit: ", "> "}) {
+        size_t at = e.find(before);
+        if (at == std::string::npos) continue;
+        if (long n = plausible(digitsAt(at + strlen(before))); n > 0) return n;
+    }
+    // "... too large for model with 32768 maximum context length"
+    if (size_t at = e.find(" maximum context length"); at != std::string::npos && at > 0) {
+        size_t start = at;
+        while (start > 0 && isdigit((unsigned char)e[start - 1])) --start;
+        return plausible(e.substr(start, at - start));
+    }
+    return -1;
 }
 
 void CodexStreamAcc::feed(const json::Value& p) {
@@ -399,13 +652,10 @@ void CodexStreamAcc::feed(const json::Value& p) {
         const auto& r = p.at("response");
         if (model.empty()) model = r.at("model").asStr();
         if (!done) error = "codex response incomplete: " + r.at("incomplete_details").at("reason").asStr();
-        const auto& u = r.at("usage");
-        inTokens = u.at("input_tokens").asInt(-1);
-        outTokens = u.at("output_tokens").asInt(-1);
-        cacheHit = u.at("input_tokens_details").at("cached_tokens").asInt(-1);
-        if (cacheHit >= 0 && inTokens >= cacheHit) cacheMiss = inTokens - cacheHit;
+        readUsage(r.at("usage"), *this);
     } else if (type == "response.failed" || type == "error") {
-        error = p.at("response").at("error").at("message").asStr();
+        error = wireError(p.at("response"));
+        if (error.empty()) error = wireError(p);
         if (error.empty()) error = p.at("message").asStr();
         if (error.empty()) error = "codex stream error";
     }
@@ -413,13 +663,10 @@ void CodexStreamAcc::feed(const json::Value& p) {
 
 ChatResponse CodexStreamAcc::finish() {
     ChatResponse r;
+    static_cast<Usage&>(r) = *this;
     r.text = text;
     r.reasoning = reasoning;
     r.calls = calls;
-    r.inTokens = inTokens;
-    r.outTokens = outTokens;
-    r.cacheHit = cacheHit;
-    r.cacheMiss = cacheMiss;
     r.servedModel = model;
     r.error = error;
     r.replay = json::Object{{"items", items}};
@@ -495,13 +742,9 @@ std::vector<std::string> sseSplit(std::string_view chunk, std::string& carry) {
 }
 
 void OpenAiStreamAcc::feed(const json::Value& p) {
-    readUsage(p.at("usage"), inTokens, outTokens, cacheHit, cacheMiss, cost);
+    readUsage(p.at("usage"), *this);
     if (model.empty()) model = p.at("model").asStr();  // first chunk wins; "" stays unverified
-    if (p.has("error")) {
-        error = p.at("error").at("message").asStr();
-        if (error.empty()) error = "provider stream error";
-        return;
-    }
+    if (error = wireError(p); !error.empty()) return;
     const auto& choices = p.at("choices");
     if (choices.isArr() && choices.size() > 0) {
         if (choices.at(0).at("finish_reason").isStr()) {
@@ -509,28 +752,27 @@ void OpenAiStreamAcc::feed(const json::Value& p) {
             done = true;
         }
         const auto& delta = choices.at(0).at("delta");
-        if (delta.has("content") && delta.at("content").isStr())
-            text += delta.at("content").asStr();
+        readContent(delta.at("content"), text, reasoning);
+        readContent(delta.at("refusal"), text, reasoning);  // OpenAI declines in a field of its own
         // Thinking preview shapes (DeepSeek reasoning_content, OpenRouter
         // reasoning / reasoning_details). Replay intact for tool continuation.
-        if (delta.has("reasoning_content") && delta.at("reasoning_content").isStr())
-            reasoning += delta.at("reasoning_content").asStr();
-        if (delta.has("reasoning")) {
-            const auto& r = delta.at("reasoning");
-            if (r.isStr()) reasoning += r.asStr();
-        }
+        const size_t preview = reasoning.size();
+        readContent(delta.at("reasoning_content"), reasoning, reasoning);
+        if (reasoning.size() == preview) readContent(delta.at("reasoning"), reasoning, reasoning);
+        const bool previewed = reasoning.size() != preview;  // the details repeat the same text
         const auto& rds = delta.at("reasoning_details");
         if (rds.isArr()) {
             for (const auto& rd : rds.asArr()) {
-                if (rd.has("text") && rd.at("text").isStr()) reasoning += rd.at("text").asStr();
+                if (!previewed) reasoning += rd.at("text").asStr() + rd.at("summary").asStr();
                 long idx = streamIndex(rd.at("index"));
                 if (idx < 0 || idx >= 64) { error = "invalid reasoning index"; return; }
                 if ((size_t)idx >= details.size()) details.resize(idx + 1, json::Object{});
                 for (const auto& [key, val] : rd.asObj()) {
-                    auto& dst = details[idx].asObj()[key];
-                    if (key == "text" || key == "data" || key == "signature")
-                        dst = dst.asStr() + val.asStr();
-                    else dst = val;
+                    auto& o = details[idx].asObj();
+                    if (key == "text" || key == "summary" || key == "data" || key == "signature") {
+                        if (val.isStr()) appendTo(o, key.c_str(), val.asStr());
+                        else if (!o.count(key)) o[key] = val;
+                    } else o[key] = val;
                 }
             }
         }
@@ -556,6 +798,7 @@ void OpenAiStreamAcc::feed(const json::Value& p) {
                 if (name != pe.name) pe.name += name;
                 if (fn.has("arguments") && fn.at("arguments").isStr())
                     pe.args += fn.at("arguments").asStr();
+                if (tc.at("extra_content").isObj()) pe.extra = tc.at("extra_content");
             }
         }
     }
@@ -563,13 +806,9 @@ void OpenAiStreamAcc::feed(const json::Value& p) {
 
 ChatResponse OpenAiStreamAcc::finish() {
     ChatResponse r;
+    static_cast<Usage&>(r) = *this;
     r.text = text;
     r.reasoning = reasoning;
-    r.inTokens = inTokens;
-    r.outTokens = outTokens;
-    r.cacheHit = cacheHit;
-    r.cacheMiss = cacheMiss;
-    r.cost = cost;
     r.servedModel = model;
     r.error = error;
     r.stopReason = stopReason;
@@ -582,6 +821,7 @@ ChatResponse OpenAiStreamAcc::finish() {
         tc.id = pe.id;
         tc.name = pe.name;
         tc.argsJson = pe.args;
+        tc.extra = std::move(pe.extra);
         r.calls.push_back(std::move(tc));
     }
     return r;
@@ -590,7 +830,7 @@ ChatResponse OpenAiStreamAcc::finish() {
 void AnthropicStreamAcc::feed(const json::Value& p) {
     std::string type = p.at("type").asStr();
     if (type == "error") {
-        error = p.at("error").at("message").asStr();
+        error = wireError(p);
         if (error.empty()) error = "provider stream error";
         return;
     }
@@ -625,34 +865,32 @@ void AnthropicStreamAcc::feed(const json::Value& p) {
             auto& value = blocks[idx].value;
             if (value.isNull()) value = json::Object{{"type", "thinking"}};
             if (!value.isObj()) { error = "invalid thinking block"; return; }
-            value.asObj()["thinking"] = value.at("thinking").asStr() + d.at("thinking").asStr();
+            appendTo(value.asObj(), "thinking", d.at("thinking").asStr());
         } else if (dt == "signature_delta") {
             auto& value = blocks[idx].value;
             if (value.isNull()) value = json::Object{{"type", "thinking"}};
             if (!value.isObj()) { error = "invalid thinking block"; return; }
-            value.asObj()["signature"] = value.at("signature").asStr() + d.at("signature").asStr();
+            appendTo(value.asObj(), "signature", d.at("signature").asStr());
         }
     } else if (type == "message_start" || type == "message_delta") {
         if (type == "message_start" && model.empty()) model = p.at("message").at("model").asStr();
         const auto& u = type == "message_start" ? p.at("message").at("usage") : p.at("usage");
         for (const auto& [key, val] : u.asObj()) usage.asObj()[key] = val;
-        readUsage(usage, inTokens, outTokens, cacheHit, cacheMiss, cost);
+        readUsage(usage, *this);
         if (p.at("delta").has("stop_reason")) stopReason = p.at("delta").at("stop_reason").asStr();
+        if (p.at("delta").at("stop_details").isObj()) stopDetail = refusalDetail(p.at("delta").at("stop_details"));
     }
 }
 
 ChatResponse AnthropicStreamAcc::finish() {
     ChatResponse r;
+    static_cast<Usage&>(r) = *this;
     r.text = text;
     r.reasoning = reasoning;
-    r.inTokens = inTokens;
-    r.outTokens = outTokens;
-    r.cacheHit = cacheHit;
-    r.cacheMiss = cacheMiss;
-    r.cost = cost;
     r.servedModel = model;
     r.error = error;
     r.stopReason = stopReason;
+    r.stopDetail = stopDetail;
     json::Array thinking;
     for (auto& b : blocks) {
         if (b.value.at("type").asStr() == "thinking" || b.value.at("type").asStr() == "redacted_thinking")
@@ -670,17 +908,14 @@ ChatResponse AnthropicStreamAcc::finish() {
 }
 
 Result<ChatResponse> parseOpenAiResponse(const json::Value& v) {
-    if (v.has("error")) {
-        std::string msg = v.at("error").at("message").asStr();
-        if (msg.empty()) msg = json::stringify(v.at("error"));
-        return Result<ChatResponse>::Err("provider error: " + msg);
-    }
+    if (std::string msg = wireError(v); !msg.empty()) return Result<ChatResponse>::Err("provider error: " + msg);
     const auto& choices = v.at("choices");
     if (!choices.isArr() || choices.size() == 0)
         return Result<ChatResponse>::Err("provider error: no choices in response");
     const auto& msg = choices.at(0).at("message");
     ChatResponse r;
-    r.text = msg.at("content").asStr();
+    readContent(msg.at("content"), r.text, r.reasoning);
+    readContent(msg.at("refusal"), r.text, r.reasoning);
     r.stopReason = choices.at(0).at("finish_reason").asStr();
     r.replay = json::Object{};
     for (const char* key : {"reasoning_content", "reasoning_details"})
@@ -696,19 +931,18 @@ Result<ChatResponse> parseOpenAiResponse(const json::Value& v) {
             if (!c.name.empty()) r.calls.push_back(std::move(c));
         }
     }
-    readUsage(v.at("usage"), r.inTokens, r.outTokens, r.cacheHit, r.cacheMiss, r.cost);
+    readUsage(v.at("usage"), r);
     r.servedModel = v.at("model").asStr();
     return Result<ChatResponse>::Ok(std::move(r));
 }
 
 Result<ChatResponse> parseAnthropicResponse(const json::Value& v) {
-    if (v.at("type").asStr() == "error" || v.has("error")) {
-        std::string msg = v.at("error").at("message").asStr();
-        if (msg.empty()) msg = json::stringify(v);
-        return Result<ChatResponse>::Err("provider error: " + msg);
-    }
+    std::string msg = wireError(v);
+    if (msg.empty() && v.at("type").asStr() == "error") msg = json::stringify(v).substr(0, 400);
+    if (!msg.empty()) return Result<ChatResponse>::Err("provider error: " + msg);
     ChatResponse r;
     r.stopReason = v.at("stop_reason").asStr();
+    r.stopDetail = refusalDetail(v.at("stop_details"));
     json::Array thinking;
     for (const auto& b : v.at("content").asArr()) {
         std::string t = b.at("type").asStr();
@@ -723,8 +957,7 @@ Result<ChatResponse> parseAnthropicResponse(const json::Value& v) {
             r.calls.push_back(std::move(c));
         }
     }
-    const auto& u = v.at("usage");
-    readUsage(u, r.inTokens, r.outTokens, r.cacheHit, r.cacheMiss, r.cost);
+    readUsage(v.at("usage"), r);
     r.servedModel = v.at("model").asStr();
     r.replay = json::Object{{"thinking", thinking}};
     return Result<ChatResponse>::Ok(std::move(r));
@@ -750,8 +983,16 @@ Result<std::string> providerApiKey(const ProviderCfg& prov) {
     }
     // Local daemons usually run without auth; an empty key means "send no
     // Authorization header at all" (never an empty bearer token).
-    if (isLoopbackHttp(prov.baseUrl))
+    if (isLoopbackHttp(prov.baseUrl)) return Result<std::string>::Ok("");
+    // No key_env on a remote endpoint: config guarantees a header carries the
+    // credential. Resolve it here so an unset one reads as "no key".
+    if (prov.keyEnv.empty() && !(prov.headers.empty() && prov.query.empty())) {
+        for (const auto* values : {&prov.headers, &prov.query})
+            for (const auto& [name, value] : *values)
+                if (auto v = expandEnvRefs(value); !v.ok)
+                    return Result<std::string>::Err("missing " + name + ": " + v.error);
         return Result<std::string>::Ok("");
+    }
     return Result<std::string>::Err("missing API key: export " + prov.keyEnv +
                                     " in your shell (recursive pocket: expose_env it)");
 }
@@ -795,7 +1036,7 @@ long retryAfterMs(const std::string& headers) {
 }
 
 // ---------------------------------------------------------------------------
-// Part 2: curl subprocess execution (argv-based; key via -K config file).
+// Part 2: curl subprocess execution (argv-based; URL and headers via -K).
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -803,6 +1044,58 @@ std::string joinUrl(const std::string& base, const std::string& path) {
     std::string b = base;
     while (!b.empty() && b.back() == '/') b.pop_back();
     return b + path;
+}
+
+// Vendors document their Anthropic-compatible base without the version, the
+// way ANTHROPIC_BASE_URL takes it; pocket's own entries include it. Accept both.
+std::string anthropicBase(const std::string& base) {
+    for (size_t at = base.find('/', base.find("://") + 3); at != std::string::npos; at = base.find('/', at + 1))
+        if (base.size() > at + 2 && base[at + 1] == 'v' && isdigit((unsigned char)base[at + 2])) return base;
+    return joinUrl(base, "/v1");
+}
+
+// Percent-encode everything but RFC 3986 unreserved characters.
+std::string urlEncode(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : s) {
+        if (isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') out += (char)c;
+        else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+    }
+    return out;
+}
+
+// Full URL of one endpoint, with the provider's configured query parameters.
+Result<std::string> endpointUrl(const ProviderCfg& p, const std::string& path) {
+    std::string url = joinUrl(p.protocol == "anthropic" ? anthropicBase(p.baseUrl) : p.baseUrl, path);
+    char sep = '?';
+    for (const auto& [name, value] : p.query) {
+        auto v = expandEnvRefs(value);
+        if (!v.ok) return Result<std::string>::Err("provider \"" + p.name + "\" needs " + name + ": " + v.error);
+        url += sep + urlEncode(name) + "=" + urlEncode(v.value);
+        sep = '&';
+    }
+    return Result<std::string>::Ok(std::move(url));
+}
+
+// All headers of one request, as curl takes them. The user's own replace
+// pocket's by name; an empty value drops the header altogether.
+Result<std::vector<std::string>> requestHeaders(const ProviderCfg& p, const std::string& key, NamedValues own) {
+    using Headers = Result<std::vector<std::string>>;
+    if (!key.empty()) {  // loopback daemons may run without auth: never send an empty token
+        std::string name = !p.authHeader.empty() ? p.authHeader : p.protocol == "anthropic" ? "x-api-key" : "Authorization";
+        own.emplace_back(name, toLower(name) == "authorization" ? "Bearer " + key : key);
+    }
+    for (const auto& [name, value] : p.headers) {
+        auto v = expandEnvRefs(value);
+        if (!v.ok) return Headers::Err("provider \"" + p.name + "\" needs " + name + ": " + v.error);
+        std::string lower = toLower(name);
+        own.erase(std::remove_if(own.begin(), own.end(), [&](const auto& h) { return toLower(h.first) == lower; }), own.end());
+        own.emplace_back(name, v.value);
+    }
+    std::vector<std::string> out;
+    for (const auto& [name, value] : own) out.push_back(name + (value.empty() ? ":" : ": " + value));
+    return Headers::Ok(std::move(out));
 }
 
 // Per-request secret staging: stateDir()/curl-<pid>-<tag>, mode 0700.
@@ -816,27 +1109,23 @@ std::string provStaging(const std::string& tag) {
     return d;
 }
 
-// curl transport locks: HTTPS-only protocol set + modern TLS, but only for
-// https URLs. Plain http is rejected at config validation except loopback
-// (local Ollama-style daemons), which needs neither flag.
-void lockTransport(std::vector<std::string>& argv, const std::string& url) {
-    if (isLoopbackHttp(url)) {
-        argv.insert(argv.end() - 1, {"--noproxy", "*", "--proto", "=http"});
-        return;
+// One line of curl's config file, which is a small language of its own: text
+// from outside is quoted, and control characters could only be an injection.
+bool curlOption(std::string& conf, const char* option, const std::string& value) {
+    conf.append(option).append(" = \"");
+    for (unsigned char c : value) {
+        if (c < 32 || c == 127) return false;
+        if (c == '\\' || c == '"') conf += '\\';
+        conf += (char)c;
     }
-    argv.insert(argv.end() - 1, "--proto");
-    argv.insert(argv.end() - 1, "=https");
-    argv.insert(argv.end() - 1, "--proto-redir");
-    argv.insert(argv.end() - 1, "=https");
-    argv.insert(argv.end() - 1, "--tlsv1.2");
+    conf += "\"\n";
+    return true;
 }
 
-int readHttpStatus(const std::string& hdrPath) {
-    auto t = readFileBounded(hdrPath, 1 << 20);
-    if (!t.ok) return -1;
+int readHttpStatus(const std::string& headers) {
     // Last "HTTP/x ..." line wins (redirects).
-    int code = -1;
-    for (const std::string& line : splitLines(t.value)) {
+    int code = 0;
+    for (const std::string& line : splitLines(headers)) {
         if (startsWith(line, "HTTP/")) {
             size_t sp = line.find(' ');
             if (sp != std::string::npos) code = atoi(line.c_str() + sp + 1);
@@ -846,6 +1135,85 @@ int readHttpStatus(const std::string& hdrPath) {
 }
 
 }  // namespace
+
+HttpReply httpCall(const HttpCall& call) {
+    HttpReply reply;
+    auto fail = [&](std::string why) { reply.error = std::move(why); return std::move(reply); };
+    if (call.cancel && call.cancel->load()) { reply.cancelled = true; return fail("cancelled"); }
+    // A URL parameter or header may be a credential, and argv is readable
+    // through /proc: both travel in a private config file instead.
+    std::string conf;
+    bool clean = curlOption(conf, "url", call.url);
+    for (const auto& h : call.headers) clean = clean && curlOption(conf, "header", h);
+    if (!clean) return fail("invalid header characters");
+    // curl holds back a body over 1 MiB for a second, waiting for a "100
+    // Continue" that HTTP/1.1 model servers do not send.
+    conf += "header = \"Expect:\"\n";
+    // All staging lives in a per-request parent-only dir: the confined curl is
+    // granted exactly this dir, nothing else. (The child-visible session tmp
+    // is deliberately unreachable to it.)
+    std::string stage = provStaging(randHex(4));
+    if (stage.empty()) return fail("cannot stage request");
+    const std::string confPath = stage + "/curl.conf", bodyPath = stage + "/req.json", headerPath = stage + "/resp.hdr";
+    struct Cleanup {  // also covers a throwing onBody callback
+        const std::string &a, &b, &c, &dir;
+        ~Cleanup() { unlink(a.c_str()); unlink(b.c_str()); unlink(c.c_str()); rmdir(dir.c_str()); }
+    } cleanup{confPath, bodyPath, headerPath, stage};
+    if (!writeNewFile(confPath, conf).ok || (!call.body.empty() && !writeNewFile(bodyPath, call.body).ok))
+        return fail("cannot stage request");
+    SpawnOpts o;
+    o.exe = "curl";
+    o.env = providerEnv(stage);
+    o.argv = {"curl", "--disable",  // never read ambient ~/.curlrc
+              "-sS", "-N",          // no buffering: SSE chunks must reach us as generated
+              "--no-progress-meter", "--globoff", "--connect-timeout", std::to_string(call.connectTimeoutSec),
+              "--max-time", std::to_string((double)std::max(1L, call.timeoutMs) / 1000), "-K", confPath, "-D", headerPath};
+    if (!call.method.empty()) o.argv.insert(o.argv.end(), {"-X", call.method});
+    if (!call.body.empty()) o.argv.insert(o.argv.end(), {"--data-binary", "@" + bodyPath});
+    // HTTPS-only protocol set and modern TLS. Plain http exists only for
+    // loopback daemons (config validation), which must not go through a proxy.
+    if (isLoopbackHttp(call.url)) o.argv.insert(o.argv.end(), {"--noproxy", "*", "--proto", "=http"});
+    else o.argv.insert(o.argv.end(), {"--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"});
+    o.timeoutMs = call.timeoutMs + 5000;  // curl enforces its own limit first
+    o.outLimit = call.limit;
+    o.keepLimit = call.keep;
+    o.stopOnLimit = true;
+    o.cancel = call.cancel;
+    bool enough = false;
+    o.enough = &enough;
+    if (call.onBody)
+        o.onChunk = [&](std::string_view chunk, bool isErr) {
+            if (!isErr && !enough && !call.onBody(chunk)) enough = true;
+        };
+    ChildSpec cs;
+    cs.providerCurl = true;
+    cs.providerTmp = stage;
+    o.childSetup = [cs]() { childEnterSandbox(cs); };
+    SpawnResult r = spawn(o);
+    if (auto headers = readFileBounded(headerPath, 1 << 20); headers.ok) reply.headers = std::move(headers.value);
+    reply.status = readHttpStatus(reply.headers);
+    reply.body = std::move(r.out);
+    reply.cancelled = r.cancelled;
+    reply.timedOut = r.timedOut || r.exitCode == 28;
+    reply.tooLarge = r.truncated;
+    if (r.cancelled) return fail("cancelled");
+    if (r.truncated) return fail("response exceeds " + std::to_string(call.limit >> 20) + " MiB");
+    if (reply.timedOut) return fail("timed out");
+    if (!r.stopped && (!r.ok || r.exitCode != 0)) {
+        std::string why = trim(r.err).substr(0, 500);
+        return fail(why.empty() ? "curl failed (exit " + std::to_string(r.exitCode) + ")" : why);
+    }
+    return reply;
+}
+
+std::string httpHeader(const std::string& headers, const std::string& name) {
+    std::string value, want = toLower(name) + ":";
+    for (const auto& line : splitLines(headers)) {
+        if (startsWith(line, "HTTP/")) value.clear();  // only the final response counts
+        else if (startsWith(toLower(line), want)) value = trim(line.substr(want.size()));
+    }
+    return value;
+}
 
 // Sleep ms in short slices so Ctrl-C also cancels a retry cooldown.
 bool sleepCancellable(long ms, std::atomic<bool>* cancel) {
@@ -870,102 +1238,31 @@ bool curlAvailable() {
 }
 
 long parseModelsContext(const std::string& body, const std::string& modelId) {
-    auto v = json::parse(body);
-    if (!v.ok) return -1;
-    const json::Value* arr = nullptr;
-    if (v.value.isObj() && v.value.at("data").isArr()) arr = &v.value.at("data");
-    // Gemini: {"models":[{"name":"models/gemini-...","inputTokenLimit":N}]}
-    else if (v.value.isObj() && v.value.at("models").isArr())
-        arr = &v.value.at("models");
-    else if (v.value.isArr()) arr = &v.value;
-    if (!arr) return -1;
-    for (const auto& e : arr->asArr()) {
-        if (!e.isObj()) continue;
-        std::string id = e.at("id").asStr();
-        if (id.empty()) {
-            id = e.at("name").asStr();
-            if (startsWith(id, "models/")) id = id.substr(7);
-        }
-        if (id != modelId) continue;
-        for (const char* f :
-             {"context_length", "context_window", "max_context", "max_context_length",
-              "max_model_len", "context", "inputTokenLimit"}) {
-            long n = e.at(f).asInt(-1);
-            if (n >= 512 && n <= 10000000) return n;
-        }
-        return -1;  // id matched but unpublished
-    }
-    return -1;
+    const auto models = parseCatalog("", body);
+    const CatalogModel* m = catalogFind(models, "", modelId);
+    return m ? m->context : -1;
 }
 
 Result<std::string> httpRequest(const std::string& url, const std::string& secretHeader,
                                 const std::string& body, long timeoutMs,
                                 const std::vector<std::string>& headers, std::atomic<bool>* cancel) {
-    if (cancel && cancel->load()) return Result<std::string>::Err("cancelled");
-    // curl's config is its own language: never interpolate raw header text.
-    std::string escaped;
-    for (unsigned char c : secretHeader) {
-        if (c < 32 || c == 127) return Result<std::string>::Err("invalid header characters");
-        if (c == '\\' || c == '"') escaped.push_back('\\');
-        escaped.push_back((char)c);
+    HttpCall call;
+    call.url = url;
+    call.headers = headers;
+    if (!secretHeader.empty()) call.headers.push_back(secretHeader);
+    if (!body.empty()) call.headers.push_back("Content-Type: application/json");
+    call.body = body;
+    call.timeoutMs = std::clamp(timeoutMs, 1L, 600000L);
+    call.cancel = cancel;
+    HttpReply r = httpCall(call);
+    if (!r.error.empty()) {
+        bool known = r.cancelled || r.error == "invalid header characters" || r.error == "cannot stage request";
+        return Result<std::string>::Err(known ? r.error : r.timedOut ? "timeout" : r.tooLarge ? "response too large"
+                                                                                              : "transport failed");
     }
-    for (const auto& h : headers)
-        for (unsigned char c : h)
-            if (c < 32 || c == 127) return Result<std::string>::Err("invalid header characters");
-    timeoutMs = std::clamp(timeoutMs, 1L, 600000L);
-    std::string stage = provStaging(randHex(4));
-    if (stage.empty()) return Result<std::string>::Err("cannot stage request");
-    std::string cfgPath = stage + "/curl.conf", bodyPath = stage + "/req.json";
-    struct Cleanup {
-        std::string a, b, d;
-        ~Cleanup() { unlink(a.c_str()); unlink(b.c_str()); rmdir(d.c_str()); }
-    } cleanup{cfgPath, bodyPath, stage};
-    SpawnOpts o;
-    o.exe = "curl";
-    o.env = providerEnv(stage);
-    o.argv = {"curl", "--disable", "-sS", "--no-progress-meter", "--connect-timeout", "5",
-              "--max-time", std::to_string((double)timeoutMs / 1000), "-w",
-              "\n%{http_code}", url};
-    // The secret header travels in a 0600 -K config, never in argv.
-    if (!secretHeader.empty()) {
-        if (!atomicWriteFile(cfgPath, "header = \"" + escaped + "\"\n", 0600).ok)
-            return Result<std::string>::Err("cannot stage request");
-        o.argv.insert(o.argv.end() - 1, {"-K", cfgPath});
-    }
-    for (const auto& h : headers) o.argv.insert(o.argv.end() - 1, {"-H", h});
-    if (!body.empty()) {
-        if (!atomicWriteFile(bodyPath, body, 0600).ok)
-            return Result<std::string>::Err("cannot stage request");
-        o.argv.insert(o.argv.end() - 1, {"-H", "Content-Type: application/json", "--data-binary",
-                                         "@" + bodyPath});
-    }
-    lockTransport(o.argv, url);
-    o.timeoutMs = timeoutMs + 1000;
-    o.cancel = cancel;
-    o.outLimit = 16 << 20;
-    o.stopOnLimit = true;
-    ChildSpec cs;
-    cs.providerCurl = true;
-    cs.providerTmp = stage;
-    o.childSetup = [cs]() { childEnterSandbox(cs); };
-    SpawnResult r = spawn(o);
-    if (r.cancelled) return Result<std::string>::Err("cancelled");
-    if (!r.ok || r.exitCode != 0 || r.truncated)
-        return Result<std::string>::Err(r.timedOut || r.exitCode == 28 ? "timeout"
-                                        : r.truncated ? "response too large"
-                                                      : "transport failed");
-    size_t nl = r.out.rfind('\n');
-    int code = nl == std::string::npos ? 0 : atoi(r.out.c_str() + nl + 1);
-    r.out.resize(nl == std::string::npos ? 0 : nl);
-    if (code < 200 || code >= 300)
-        return Result<std::string>::Err("HTTP " + std::to_string(code) + ": " +
-                                        trim(r.out.substr(0, 300)));
-    return Result<std::string>::Ok(std::move(r.out));
-}
-
-std::string providerAuthHeader(const ProviderCfg& prov, const std::string& key) {
-    if (key.empty()) return "";
-    return prov.protocol == "anthropic" ? "x-api-key: " + key : "Authorization: Bearer " + key;
+    if (r.status < 200 || r.status >= 300)
+        return Result<std::string>::Err("HTTP " + std::to_string(r.status) + ": " + trim(r.body.substr(0, 300)));
+    return Result<std::string>::Ok(std::move(r.body));
 }
 
 std::string fetchModelsBody(const ProviderCfg& prov, long timeoutMs, std::atomic<bool>* cancel) {
@@ -975,20 +1272,19 @@ std::string fetchModelsBody(const ProviderCfg& prov, long timeoutMs, std::atomic
     if (cancel && cancel->load()) return "";
     auto k = providerApiKey(prov);
     if (!k.ok) return "";  // an unset key must not poison later authenticated discovery
-    std::string key = json::stringify(json::Array{stateDir(), prov.baseUrl, prov.protocol, prov.keyEnv, k.value});
+    NamedValues own;
+    if (prov.protocol == "anthropic") own.emplace_back("anthropic-version", "2023-06-01");
+    auto headers = requestHeaders(prov, k.value, std::move(own));
+    auto url = endpointUrl(prov, "/models");
+    if (!headers.ok || !url.ok) return "";
+    std::string key = stateDir() + "\n" + url.value + "\n" + join(headers.value, "\n");
     {
         std::lock_guard<std::mutex> lk(mu);
         auto it = cache.find(key);
         if (it != cache.end() && nowMs() < it->second.expires) return it->second.body;
     }
-    std::string catalog;
-    if (k.ok) {
-        std::vector<std::string> hdrs;
-        if (prov.protocol == "anthropic") hdrs.push_back("anthropic-version: 2023-06-01");
-        auto r = httpRequest(joinUrl(prov.baseUrl, "/models"), providerAuthHeader(prov, k.value),
-                             "", timeoutMs, hdrs, cancel);
-        if (r.ok) catalog = std::move(r.value);
-    }
+    auto r = httpRequest(url.value, "", "", timeoutMs, headers.value, cancel);
+    std::string catalog = r.ok ? std::move(r.value) : "";
     std::lock_guard<std::mutex> lk(mu);
     size_t bytes = catalog.size();
     for (const auto& [id, entry] : cache) if (id != key) bytes += entry.body.size();
@@ -1006,52 +1302,62 @@ long fetchModelContext(const ProviderCfg& prov, const std::string& modelId, std:
 }
 
 Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks& cb) {
-    const std::string& proto = req.model.provider.protocol;
+    const ProviderCfg& prov = req.model.provider;
+    const std::string& proto = prov.protocol;
     if (proto != "openai" && proto != "anthropic" && proto != "codex")
         return Result<ChatResponse>::Err("unsupported protocol");
+    const bool isCodex = proto == "codex", isOpenAi = proto == "openai";
+    const bool stream = req.stream || isCodex;  // the Codex backend only streams
     // providerApiKey already reads and parses the Codex credentials to get its
     // token; asking again for the account id doubled a file read plus a JWT
     // decode on every single Codex request.
-    bool isCodex = proto == "codex";
-    CodexAuth codex;
-    Result<std::string> key;
+    std::string key;
+    NamedValues own = {{"Content-Type", "application/json"},
+                       {"Accept", stream ? "text/event-stream" : "application/json"}};
     if (isCodex) {
         auto a = codexAuth();
         if (!a.ok) return Result<ChatResponse>::Err(a.error);
-        codex = a.value;
-        key = Result<std::string>::Ok(a.value.token);
+        key = a.value.token;
+        own.insert(own.end(), {{"chatgpt-account-id", a.value.accountId}, {"OpenAI-Beta", "responses=experimental"},
+                               {"originator", "codex_cli_rs"}, {"session_id", req.sessionTag}});
     } else {
-        key = providerApiKey(req.model.provider);
-        if (!key.ok) return Result<ChatResponse>::Err(key.error);
+        auto k = providerApiKey(prov);
+        if (!k.ok) return Result<ChatResponse>::Err(k.error);
+        key = std::move(k.value);
+        if (isOpenAi) own.emplace_back("HTTP-Referer", "https://github.com/yunusemrejr/pocketharness");
+        else own.emplace_back("anthropic-version", "2023-06-01");
+        const std::string pin = req.model.options.promptCache ? sessionKeyOf(prov) : "";
+        if (startsWith(pin, "header:") && !req.sessionTag.empty()) own.emplace_back(pin.substr(7), req.sessionTag);
     }
-    bool stream = req.stream || isCodex;  // the Codex backend only streams
-    static const std::string kNoAccount;  // only the Codex backend carries one
-    const std::string& accountId = isCodex ? codex.accountId : kNoAccount;
+    auto headers = requestHeaders(prov, key, std::move(own));
+    if (!headers.ok) return Result<ChatResponse>::Err(headers.error);
+    auto url = endpointUrl(prov, isOpenAi ? "/chat/completions" : isCodex ? "/codex/responses" : "/messages");
+    if (!url.ok) return Result<ChatResponse>::Err(url.error);
 
-    bool isOpenAi = proto == "openai";
-    json::Value body = isOpenAi ? buildOpenAiBody(req) : isCodex ? buildCodexBody(req) : buildAnthropicBody(req);
-    if (!isOpenAi) {
-        // Anthropic carries system at top level; OpenAI prepends a message.
-    } else if (!req.system.empty()) {
-        // Prepend system message for OpenAI wire format.
-        json::Object sys;
-        sys["role"] = json::Value("system");
-        sys["content"] = json::Value(req.system);
-        json::Array msgs;
-        msgs.push_back(json::Value(sys));
-        for (const auto& m : body.at("messages").asArr()) msgs.push_back(m);
-        body.asObj()["messages"] = json::Value(msgs);
-    }
-    std::string url = isOpenAi ? joinUrl(req.model.provider.baseUrl, "/chat/completions")
-                      : isCodex ? joinUrl(req.model.provider.baseUrl, "/codex/responses")
-                                : joinUrl(req.model.provider.baseUrl, "/messages");
-    std::string bodyJson = json::stringify(body);
-    bool useKey = !key.value.empty();  // loopback daemons may run without auth
+    HttpCall call;
+    call.url = std::move(url.value);
+    call.headers = std::move(headers.value);
+    call.body = json::stringify(isOpenAi ? buildOpenAiBody(req, true) : isCodex ? buildCodexBody(req) : buildAnthropicBody(req));
+    call.connectTimeoutSec = 25;
+    call.cancel = cb.cancel;
+    // A stream spends a few hundred bytes of framing per token, so a long
+    // answer is many times its own size on the wire. It is parsed as it
+    // arrives; only the start is kept, for replies that are not a stream.
+    call.limit = stream ? 128U << 20 : 8U << 20;
+    call.keep = 8U << 20;
+
     auto finish = [&](Result<ChatResponse> r) {
         if (!r.ok) return r;
+        const std::string& stop = r.value.stopReason;
         if (!r.value.error.empty()) return Result<ChatResponse>::Err(r.value.error);
-        if (r.value.stopReason == "length" || r.value.stopReason == "max_tokens")
+        if (stop == "length" || stop == "max_tokens")
             return Result<ChatResponse>::Err("provider output limit reached; increase model max_tokens (no tools executed)");
+        if (stop == "model_context_window_exceeded")
+            return Result<ChatResponse>::Err("the reply ran into the model's context window (no tools executed)");
+        if (stop == "refusal" || stop == "content_filter")
+            return Result<ChatResponse>::Err("the model declined this request" +
+                                             (r.value.stopDetail.empty() ? "" : " (" + r.value.stopDetail + ")") +
+                                             "; no tools executed. Rephrase it or switch models");
         if (r.value.text.empty() && r.value.calls.empty())
             return Result<ChatResponse>::Err("empty response from provider");
         // A malformed call is answered as a failed tool result, never by
@@ -1062,22 +1368,30 @@ Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks
         if (calls.size() > 64) calls.resize(64);
         if (r.value.text.empty() && calls.empty()) return Result<ChatResponse>::Err("empty response from provider");
         std::vector<std::string> ids;
-        for (auto& call : calls) {
-            call.name = trim(call.name);
-            if (call.id.empty() || std::find(ids.begin(), ids.end(), call.id) != ids.end())
-                call.id = "call-" + randHex(8);  // keyless local adapters, reused ids
-            ids.push_back(call.id);
+        for (auto& c : calls) {
+            c.name = trim(c.name);
+            if (c.id.empty() || std::find(ids.begin(), ids.end(), c.id) != ids.end())
+                c.id = "call-" + randHex(8);  // keyless local adapters, reused ids
+            ids.push_back(c.id);
             std::string why;
-            std::string fixed = repairToolArgs(call.argsJson, &why);
+            std::string fixed = repairToolArgs(c.argsJson, &why);
             if (fixed.empty()) {
-                call.argsJson = "{}";
-                call.invalid = call.name + ": arguments were not usable JSON (" + why +
-                               "); nothing ran. Re-issue the call with one complete JSON object; "
-                               "split very large content across several smaller edits.";
-            } else call.argsJson = fixed;
+                c.argsJson = "{}";
+                c.invalid = c.name + ": arguments were not usable JSON (" + why +
+                            "); nothing ran. Re-issue the call with one complete JSON object; "
+                            "split very large content across several smaller edits.";
+            } else c.argsJson = fixed;
         }
-        if (r.value.replay.isObj())
-            r.value.replay.asObj()["model"] = req.model.provider.name + ":" + req.model.model;
+        if (r.value.replay.isObj()) {
+            auto& replay = r.value.replay.asObj();
+            replay["model"] = modelKey(req.model);
+            for (auto& c : calls)
+                if (!c.extra.isNull()) {
+                    if (!replay.count("tool_extra")) replay["tool_extra"] = json::obj();
+                    replay["tool_extra"].asObj()[c.id] = std::move(c.extra);
+                    c.extra = nullptr;
+                }
+        }
         return r;
     };
 
@@ -1085,104 +1399,13 @@ Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks
     auto fits = [&](long ms) { return req.deadlineAtMs <= 0 || nowMs() + ms + 2000 < req.deadlineAtMs; };
     for (int attempt = 0;; ++attempt) {
         if (cb.cancel && cb.cancel->load()) return Result<ChatResponse>::Err("cancelled");
-        long maxSec = 600;
+        long maxSec = prov.timeoutSec;
         if (req.deadlineAtMs > 0) {
             long remaining = (long)(req.deadlineAtMs - nowMs());
             if (remaining < 2000) return Result<ChatResponse>::Err("request deadline exceeded");
-            maxSec = std::min(600L, remaining / 1000);
+            maxSec = std::min(maxSec, remaining / 1000);
         }
-        // All staging lives in a per-attempt parent-only dir: the confined
-        // provider curl is granted exactly this dir, nothing else. (The
-        // child-visible session tmp is deliberately unreachable to it.)
-        std::string tag = randHex(4);
-        std::string stage = provStaging(tag);
-        if (stage.empty()) return Result<ChatResponse>::Err("cannot stage request");
-        std::string bodyPath = stage + "/req.json";
-        std::string hdrPath = stage + "/resp.hdr";
-        std::string cfgPath = stage + "/curl.conf";
-        struct StagingCleanup {
-            const std::string& body;
-            const std::string& headers;
-            const std::string& config;
-            const std::string& directory;
-            bool cleared = false;
-            void clear() noexcept {
-                if (cleared) return;
-                cleared = true;
-                unlink(body.c_str()); unlink(headers.c_str()); unlink(config.c_str());
-                rmdir(directory.c_str());
-            }
-            ~StagingCleanup() { clear(); }
-        } cleanup{bodyPath, hdrPath, cfgPath, stage};
-        {
-            auto w = atomicWriteFile(bodyPath, bodyJson, 0600);
-            if (!w.ok) {
-                return Result<ChatResponse>::Err("cannot stage request: " + w.error);
-            }
-            // curl -K config carries the secret header so the key never
-            // appears in argv (visible via /proc) or shell history.
-            if (useKey) {
-                std::string conf;
-                if (isCodex)
-                    conf = "header = \"Authorization: Bearer " + key.value + "\"\nheader = \"chatgpt-account-id: " +
-                           accountId + "\"\n";
-                else if (isOpenAi)
-                    conf = "header = \"Authorization: Bearer " + key.value + "\"\n";
-                else
-                    conf = "header = \"x-api-key: " + key.value + "\"\n";
-                auto w2 = atomicWriteFile(cfgPath, conf, 0600);
-                if (!w2.ok) {
-                    return Result<ChatResponse>::Err("cannot stage request: " + w2.error);
-                }
-            }
-        }
-
-        SpawnOpts o;
-        o.exe = "curl";
-        o.env = providerEnv(stage);
-        o.argv = {"curl",
-                  "--disable",  // never read ambient ~/.curlrc
-                  "-sS",
-                  "-N",  // no buffering: SSE chunks must reach us as generated
-                  "--no-progress-meter",
-                  "--connect-timeout",
-                  "25",
-                  "--max-time",
-                  std::to_string(maxSec),
-                  "-X",
-                  "POST",
-                  "-H",
-                  "Content-Type: application/json",
-                  "-H",
-                  stream ? "Accept: text/event-stream" : "Accept: application/json",
-                  "--data-binary",
-                  "@" + bodyPath,
-                  "-D",
-                  hdrPath,
-                  url};
-        if (useKey) {
-            o.argv.insert(o.argv.begin() + 2, {"-K", cfgPath});
-        }
-        if (isCodex) {
-            o.argv.insert(o.argv.end() - 1, {"-H", "OpenAI-Beta: responses=experimental", "-H",
-                                             "originator: codex_cli_rs", "-H", "session_id: " + req.sessionTag});
-        } else if (isOpenAi) {
-            o.argv.insert(o.argv.end() - 1, "-H");
-            o.argv.insert(o.argv.end() - 1,
-                          "HTTP-Referer: https://github.com/yunusemrejr/pocketharness");
-        } else {
-            o.argv.insert(o.argv.end() - 1, "-H");
-            o.argv.insert(o.argv.end() - 1, "anthropic-version: 2023-06-01");
-        }
-        lockTransport(o.argv, url);
-        o.timeoutMs = (maxSec + 20) * 1000;
-        o.outLimit = 8 << 20;
-        o.stopOnLimit = true;
-        o.cancel = cb.cancel;
-        ChildSpec cs;
-        cs.providerCurl = true;
-        cs.providerTmp = stage;
-        o.childSetup = [cs]() { childEnterSandbox(cs); };
+        call.timeoutMs = maxSec * 1000;
 
         std::string sseCarry;
         OpenAiStreamAcc oacc;
@@ -1193,107 +1416,72 @@ Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks
             return isOpenAi ? oacc.reasoning : isCodex ? cacc.reasoning : aacc.reasoning;
         };
         bool emitted = false;  // any token reached the UI: retries would duplicate it
-        o.onChunk = [&](std::string_view chunk, bool isErr) {
-            if (isErr) return;
-            if (!stream) return;
+        auto onStream = [&](std::string_view chunk) {
             for (const std::string& payload : sseSplit(chunk, sseCarry)) {
                 if (payload == "[DONE]") { oacc.done = true; continue; }
                 if (payload.empty()) continue;
-                auto v = json::parse(payload);
+                auto v = json::parseWire(payload);
                 if (!v.ok) { oacc.error = aacc.error = cacc.error = "invalid JSON in provider stream"; continue; }
                 size_t before = curText().size();
                 size_t rBefore = curReason().size();
                 if (isOpenAi) oacc.feed(v.value);
                 else if (isCodex) cacc.feed(v.value);
                 else aacc.feed(v.value);
-                size_t after = curText().size();
-                if (after > before) emitted = true;
-                if (cb.onToken && after > before) {
-                    const std::string& t = curText();
-                    cb.onToken(std::string_view(t.data() + before, after - before));
+                if (size_t after = curText().size(); after > before) {
                     emitted = true;
+                    if (cb.onToken) cb.onToken(std::string_view(curText()).substr(before, after - before));
                 }
-                size_t rAfter = curReason().size();
-                if (rAfter > rBefore) emitted = true;
-                if (cb.onReasoning && rAfter > rBefore) {
-                    const std::string& t = curReason();
-                    cb.onReasoning(std::string_view(t.data() + rBefore, rAfter - rBefore));
+                if (size_t after = curReason().size(); after > rBefore) {
                     emitted = true;
+                    if (cb.onReasoning) cb.onReasoning(std::string_view(curReason()).substr(rBefore, after - rBefore));
                 }
             }
+            return true;
         };
+        if (stream) call.onBody = onStream;
 
-        SpawnResult r = spawn(o);
+        HttpReply r = httpCall(call);
         // Capture a final event even if the gateway omitted the blank line.
         // Metering must happen before every early return and internal retry.
-        if (stream && !sseCarry.empty()) o.onChunk("\n\n", false);
+        if (stream && !sseCarry.empty()) onStream("\n\n");
         if (cb.onUsage) {
             ChatResponse usage;
             if (stream) {
-                auto copy = [&](const auto& acc) {
-                    usage.inTokens = acc.inTokens;
-                    usage.outTokens = acc.outTokens;
-                    usage.cacheHit = acc.cacheHit;
-                    usage.cacheMiss = acc.cacheMiss;
-                    usage.cost = acc.cost;
-                    usage.servedModel = acc.model;
-                };
-                if (isOpenAi) copy(oacc);
-                else if (isCodex) copy(cacc);
-                else copy(aacc);
+                static_cast<Usage&>(usage) = isOpenAi ? (const Usage&)oacc : isCodex ? (const Usage&)cacc : (const Usage&)aacc;
+                usage.servedModel = isOpenAi ? oacc.model : isCodex ? cacc.model : aacc.model;
             }
             // Covers nonstreaming requests, plain JSON gateways ignoring
             // stream:true, and error responses which still report a bill.
-            auto plain = json::parse(r.out);
+            auto plain = json::parseWire(r.body);
             if (plain.ok) {
-                readUsage(plain.value.at("usage"), usage.inTokens, usage.outTokens,
-                          usage.cacheHit, usage.cacheMiss, usage.cost);
+                readUsage(plain.value.at("usage"), usage);
                 if (usage.servedModel.empty()) usage.servedModel = plain.value.at("model").asStr();
-                if (isCodex)
-                    readUsage(plain.value.at("response").at("usage"), usage.inTokens, usage.outTokens,
-                              usage.cacheHit, usage.cacheMiss, usage.cost);
+                if (isCodex) readUsage(plain.value.at("response").at("usage"), usage);
             }
             cb.onUsage(usage);
         }
-        int http = readHttpStatus(hdrPath);
-        auto headers = readFileBounded(hdrPath, 1 << 20);
-        long retryAfter = headers.ok ? retryAfterMs(headers.value) : 0;
-        cleanup.clear();  // before backoff; the destructor also covers throwing callbacks
-
         if (r.cancelled) return Result<ChatResponse>::Err("cancelled");
-        if (r.truncated) return Result<ChatResponse>::Err("provider response exceeds 8 MiB limit");
-        bool timedOut = r.timedOut || r.exitCode == 28;
-        bool transportFailed = !r.ok || r.exitCode != 0;
+        if (r.tooLarge) return Result<ChatResponse>::Err("provider " + r.error);
+        const bool timedOut = r.timedOut, transportFailed = !r.error.empty();
+        const int http = r.status;
+        long retryAfter = retryAfterMs(r.headers);
         std::string failMsg;
-        if (timedOut) {
-            failMsg = "provider request timed out";
-        } else if (transportFailed) {
-            failMsg = trim(r.err);
-            if (failMsg.size() > 500) failMsg = failMsg.substr(0, 500);
-            if (failMsg.empty())
-                failMsg = "curl failed (exit " + std::to_string(r.exitCode) + ")";
-        } else if (http != -1 && (http < 200 || http >= 300)) {
+        if (timedOut) failMsg = "provider request timed out";
+        else if (transportFailed) failMsg = r.error;
+        else if (http != 0 && (http < 200 || http >= 300)) {
             failMsg = "HTTP " + std::to_string(http);
-            // Error bodies may be JSON or SSE; extract a message cheaply.
-            std::string blob = stream ? std::string() : r.out;
-            if (stream) {
-                // Re-scan stdout for an error payload.
-                std::string carry2;
-                for (const std::string& p : sseSplit(r.out, carry2)) {
-                    if (p.empty() || p == "[DONE]") continue;
-                    blob = p;
-                    break;
-                }
-                if (blob.empty()) blob = r.out.substr(0, 2000);
+            // Error bodies are JSON, or JSON framed as an SSE event.
+            std::string blob = r.body, carry;
+            for (std::string& p : sseSplit(blob + "\n\n", carry))
+                if (!p.empty() && p != "[DONE]") { blob = std::move(p); break; }
+            auto v = json::parseWire(blob);
+            std::string why = v.ok ? wireError(v.value) : trim(blob).substr(0, 300);
+            if (why.empty() && v.ok) why = v.value.at("message").asStr();
+            if (why.empty() && v.ok) {  // FastAPI servers (vLLM and others)
+                const auto& detail = v.value.at("detail");
+                why = detail.isStr() ? detail.asStr() : detail.at((size_t)0).at("msg").asStr();
             }
-            auto v = json::parse(blob);
-            if (v.ok) {
-                std::string em = v.value.at("error").at("message").asStr();
-                if (em.empty()) em = v.value.at("message").asStr();
-                if (!em.empty()) failMsg += ": " + em.substr(0, 500);
-            } else if (!blob.empty()) {
-                failMsg += ": " + trim(blob).substr(0, 300);
-            }
+            if (!why.empty()) failMsg += ": " + why.substr(0, 800);
         }
         if (!failMsg.empty()) {
             // Gateway codes (408/409/425/52x) and "Provider returned error"-style
@@ -1301,7 +1489,7 @@ Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks
             bool gateway = http == 408 || http == 409 || http == 425 || (http >= 520 && http <= 529) ||
                            (http != 400 && http != 401 && http != 403 && http != 404 && http != 413 &&
                             http != 422 && isTransientProviderMessage(failMsg.substr(std::min<size_t>(8, failMsg.size()))));
-            bool retry = attempt + 1 < kChatMaxAttempts &&
+            bool retry = attempt + 1 < kChatMaxAttempts && !isContextOverflow(failMsg) &&
                          (shouldRetryRequest(http, transportFailed, timedOut, emitted) || (gateway && !emitted && !timedOut));
             long ms = std::max(retryDelayMs(attempt + 1), retryAfter);
             if (retry && !fits(ms)) failMsg += " (request deadline reached; not retrying)";
@@ -1331,9 +1519,9 @@ Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks
         if (stream) {
             ChatResponse resp = isOpenAi ? oacc.finish() : isCodex ? cacc.finish() : aacc.finish();
             std::string err = resp.error;
-            if (err.empty() && resp.text.empty() && resp.calls.empty() && !r.out.empty()) {
+            if (err.empty() && resp.text.empty() && resp.calls.empty() && resp.stopReason.empty() && !r.body.empty()) {
                 // Some gateways ignore stream:true and return plain JSON.
-                auto v = json::parse(r.out);
+                auto v = json::parseWire(r.body);
                 if (v.ok) {
                     auto parsed = finish(isOpenAi ? parseOpenAiResponse(v.value) : parseAnthropicResponse(v.value));
                     if (parsed.ok) {
@@ -1352,7 +1540,7 @@ Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks
             if (!sleepCancellable(retryDelayMs(attempt + 1), cb.cancel)) return Result<ChatResponse>::Err("cancelled");
             continue;
         }
-        auto v = json::parse(r.out);
+        auto v = json::parseWire(r.body);
         if (!v.ok) return Result<ChatResponse>::Err("invalid JSON from provider: " + v.error);
         auto parsed = finish(isOpenAi ? parseOpenAiResponse(v.value) : parseAnthropicResponse(v.value));
         if (parsed.ok || !retryInBand(parsed.error)) return parsed;
@@ -1360,47 +1548,96 @@ Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks
     }
 }
 
-void applyQuirk(ModelOptions& o, const std::string& quirk) {
-    if (quirk == "no_reasoning") o.reasoning = "none";
-    else if (quirk == "no_stream_usage") o.streamUsage = false;
-    else if (quirk == "max_tokens" || quirk == "max_completion_tokens") o.tokenParameter = quirk;
+bool applyQuirk(ModelOptions& o, const std::string& quirk) {
+    auto set = [](auto& field, auto value) {
+        bool changed = !(field == value);
+        field = std::move(value);
+        return changed;
+    };
+    using S = std::string;
+    if (quirk == "no_reasoning") return set(o.reasoning, S("none"));
+    if (quirk == "adaptive_thinking") return set(o.reasoning, S("adaptive"));
+    if (quirk == "budget_thinking") return set(o.reasoning, S("budget"));
+    if (quirk == "no_stream_usage") return set(o.streamUsage, false);
+    if (quirk == "no_cache_marks") return set(o.promptCache, false);
+    if (quirk == "no_cache_ttl") return set(o.cacheTtl, S());
+    if (quirk == "max_tokens" || quirk == "max_completion_tokens") return set(o.tokenParameter, quirk);
+    if (startsWith(quirk, "efforts=")) return set(o.efforts, quirk.substr(8));
+    return false;
 }
+
+namespace {
+// Read off the body itself, so this can never disagree with the builders. Only
+// rejected requests pay for building it again.
+SentFeatures sentFeatures(const ChatRequest& req) {
+    const std::string& proto = req.model.provider.protocol;
+    const json::Value b = proto == "openai" ? buildOpenAiBody(req) : proto == "codex" ? buildCodexBody(req)
+                                                                                       : buildAnthropicBody(req);
+    SentFeatures s;
+    if (b.has("max_completion_tokens")) s.tokenParameter = "max_completion_tokens";
+    s.effort = b.at("reasoning_effort").asStr() + b.at("reasoning").at("effort").asStr() + b.at("output_config").at("effort").asStr();
+    s.thinking = b.at("thinking").at("type").asStr();
+    s.reasoning = !s.effort.empty() || !s.thinking.empty() || b.has("reasoning");
+    s.cacheMarks = wantsCacheMarks(req);
+    s.cacheTtl = s.cacheMarks && !req.model.options.cacheTtl.empty();
+    const std::string self = modelKey(req.model);
+    s.replay = !req.dropReplay && std::any_of(req.messages.begin(), req.messages.end(), [&](const ChatMessage& m) {
+        return m.replay.at("model").asStr() == self;
+    });
+    return s;
+}
+}  // namespace
 
 Result<ChatResponse> chatRequest(const ChatRequest& original, const ChatCallbacks& cb) {
     // Learned wire quirks apply before the first attempt; a recognizable 400
     // teaches a new one and retries once per quirk. Nothing to configure.
     ChatRequest req = original;
     if (req.thinking == "adaptive") req.thinking = "medium";  // callers without per-round state
-    std::string key = req.model.provider.name + ":" + req.model.model;
-    // DeepSeek always supports thinking; a stored "no_reasoning" came from its
-    // reasoning-replay 400 (fixed since 0.7.2) and would only disable thinking.
+    const std::string key = modelKey(req.model);
+    const bool anthropic = req.model.provider.protocol == "anthropic";
+    const ClaudeTraits claude = claudeTraits(req.model.model);
+    // Some stored "no_reasoning" verdicts came from pocket's own mistakes, not
+    // from the model: DeepSeek's reasoning-replay 400 (fixed since 0.7.2), and
+    // token budgets sent to Claude versions that only take an effort.
+    const bool alwaysReasons = isDeepSeek(req.model) || (anthropic && claude.effort);
     for (const auto& q : brainQuirks(key))
-        if (!(q == "no_reasoning" && isDeepSeek(req.model))) applyQuirk(req.model.options, q);
+        if (!(q == "no_reasoning" && alwaysReasons)) applyQuirk(req.model.options, q);
     for (int learned = 0;; ++learned) {
         int64_t t0 = nowMs();
         auto r = chatRequestOnce(req, cb);
+        r.value.replayDropped = r.ok && req.dropReplay && !original.dropReplay;
         bool payloadFault = !r.ok && startsWith(r.error, "HTTP 4") && !startsWith(r.error, "HTTP 429");
         if (r.ok || (!payloadFault && r.error != "cancelled"))
             brainNoteHealth(brainRouteKey(req.model.provider.name, req.model.model, req.model.routing), r.ok, (long)(nowMs() - t0));
         if (r.ok || learned >= 3) return r;
+        const ModelOptions& o = req.model.options;
         // A stale catalog can miss that reasoning is mandatory: lower it
         // instead of learning "no_reasoning" (which means default=max effort).
-        if (req.model.options.thinkOff == "disable" && toLower(r.error).find("mandatory") != std::string::npos) {
+        if (o.thinkOff == "disable" && toLower(r.error).find("mandatory") != std::string::npos) {
             req.model.options.thinkOff = "low";
             continue;
         }
-        bool sentReasoning = req.model.options.reasoning != "none" && req.thinking != "auto" &&
-                             (req.thinking != "off" || isDeepSeek(req.model) ||
-                              (isOpenRouter(req.model) && !req.model.options.thinkOff.empty()));
-        std::string q = quirkFromError(r.error, sentReasoning, req.model.options.tokenParameter);
+        if (!payloadFault) return r;
+        const SentFeatures sent = sentFeatures(req);
+        std::string q = quirkFromError(r.error, sent);
+        if (q == "drop_replay_once") {
+            // Stored reasoning is only valid in the exact history it was made
+            // in. The conversation survives without it; the reply is not worth
+            // losing over it.
+            req.dropReplay = true;
+            if (sent.thinking == "enabled") req.thinking = "off";  // older models want their blocks back otherwise
+            if (cb.onNotice) cb.onNotice(key + " rejected its earlier reasoning; retrying without it");
+            continue;
+        }
         if (q == "thinking_off_once" && req.thinking != "off") {
             req.thinking = "off";
             if (cb.onNotice) cb.onNotice(key + " rejected the replayed reasoning; retrying this request without thinking");
             continue;
         }
         if (q.empty() || q == "thinking_off_once") return r;
+        // Not worth a retry, or a lesson, when nothing would change by it.
+        if ((q == "no_reasoning" && alwaysReasons) || !applyQuirk(req.model.options, q)) return r;
         brainNoteQuirk(key, q);
-        applyQuirk(req.model.options, q);
         if (cb.onNotice) cb.onNotice("learned " + key + " quirk: " + q + "; retrying");
     }
 }

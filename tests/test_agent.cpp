@@ -976,7 +976,7 @@ TEST(agent_Subscriptions_Are_Excluded_From_Metered_Cost) {
     AgentOpts opts;
     opts.model = resolveModel(defaultConfig(), "glm").value;
     opts.model.provider.protocol = "codex";
-    opts.model.inPrice = opts.model.outPrice = 100;
+    opts.model.options.inPrice = opts.model.options.outPrice = 100;
     opts.request = [](const ChatRequest&, const ChatCallbacks&) {
         ChatResponse r;
         r.text = "done";
@@ -1091,8 +1091,8 @@ TEST(agent_Local_Gateway_Uses_Known_Prices_Or_Marks_Unknown) {
     AgentOpts opts;
     opts.model = resolveModel(defaultConfig(), "glm").value;
     opts.model.provider.baseUrl = "http://127.0.0.1:9999/v1";
-    opts.model.inPrice = 2;
-    opts.model.outPrice = 4;
+    opts.model.options.inPrice = 2;
+    opts.model.options.outPrice = 4;
     opts.request = [](const ChatRequest&, const ChatCallbacks&) {
         ChatResponse r;
         r.text = "done";
@@ -1104,7 +1104,7 @@ TEST(agent_Local_Gateway_Uses_Known_Prices_Or_Marks_Unknown) {
     CHECK(priced.runTurn("hello").empty());
     CHECK_EQ(priced.stats().cost, 6.0);
     CHECK(priced.stats().costEstimated);
-    opts.model.inPrice = opts.model.outPrice = -1;
+    opts.model.options.inPrice = opts.model.options.outPrice = -1;
     Agent unknown(opts);
     CHECK(unknown.runTurn("hello").empty());
     CHECK(unknown.stats().costIncomplete);

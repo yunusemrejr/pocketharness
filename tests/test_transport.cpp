@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <stdexcept>
+#include "../src/brain.h"
 #include "../src/oversee.h"
 #include "../src/provider.h"
 
@@ -41,16 +42,15 @@ struct LocalServer {
                 timeval timeout{3, 0};
                 setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
                 std::string request;
-                char buf[4096];
-                while (true) {
+                char buf[65536];
+                for (size_t whole = 0; whole == 0 || request.size() < whole;) {
                     ssize_t n = recv(client, buf, sizeof(buf), 0);
                     if (n <= 0) break;
                     request.append(buf, n);
-                    size_t end = request.find("\r\n\r\n");
-                    if (end == std::string::npos) continue;
-                    size_t key = toLower(request).find("content-length:");
-                    size_t size = key == std::string::npos ? 0 : strtoul(request.c_str() + key + 15, nullptr, 10);
-                    if (request.size() >= end + 4 + size) break;
+                    size_t end = whole ? 0 : request.find("\r\n\r\n");
+                    if (whole || end == std::string::npos) continue;
+                    size_t key = toLower(request.substr(0, end)).find("content-length:");
+                    whole = end + 4 + (key == std::string::npos ? 0 : strtoul(request.c_str() + key + 15, nullptr, 10));
                 }
                 if (request.empty()) { close(client); continue; }  // port-only health probes
                 ++i;
@@ -227,6 +227,165 @@ TEST(transport_Http_Creates_Staging_And_Escapes_Secret_Header) {
     server.join();
     CHECK(server.requests[0].find("X-Secret: quote\"and\\slash") != std::string::npos);
     CHECK(!httpRequest(server.url, "X-Secret: key\nurl = http://elsewhere/", "", 1000).ok);
+    rmRf(dir);
+    return "";
+}
+
+TEST(transport_Provider_Headers_And_Query_Stay_Out_Of_Argv) {
+    std::string dir = makeTempDir("pocket-http-private");
+    HomeGuard hg(dir);
+    EnvGuard key("POCKET_FIXTURE_KEY", "primary-secret"), extra("POCKET_FIXTURE_EXTRA", "second secret/+&");
+    const std::string ok = http("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+    // Whatever curl is running for this process while the request is in flight.
+    std::string argv;
+    LocalServer server({ok, http(R"({"data":[{"id":"local-model","context_length":4096}]})"), ok}, 0, [&] {
+        DIR* proc = opendir("/proc");
+        while (auto* e = proc ? readdir(proc) : nullptr) {
+            auto cmd = readFileBounded("/proc/" + std::string(e->d_name) + "/cmdline", 1 << 16);
+            if (cmd.ok && cmd.value.find("curl") != std::string::npos && cmd.value.find(dir) != std::string::npos) argv += cmd.value;
+        }
+        if (proc) closedir(proc);
+    });
+    auto req = requestFor(server);
+    auto& p = req.model.provider;
+    p.keyEnv = "POCKET_FIXTURE_KEY";
+    p.headers = {{"X-Extra", "v-${POCKET_FIXTURE_EXTRA}"}, {"http-referer", ""}, {"Accept", "text/plain"}};
+    p.query = {{"api-version", "2026-01-01"}, {"token", "${POCKET_FIXTURE_EXTRA}"}};
+    p.sessionKey = "header:X-Affinity";
+    req.sessionTag = "session-9";
+    CHECK(chatRequest(req, {}).ok);
+    CHECK(fetchModelContext(p, "local-model") == 4096);
+    p.authHeader = "X-Custom-Key";
+    CHECK(chatRequest(req, {}).ok);
+    server.join();
+    CHECK(!argv.empty());
+    for (const char* secret : {"primary-secret", "second secret", "second%20secret", "api-version", "127.0.0.1"})
+        if (argv.find(secret) != std::string::npos) return std::string("in argv: ") + secret;
+    const std::string& chat = server.requests[0];
+    CHECK(startsWith(chat, "POST /v1/chat/completions?api-version=2026-01-01&token=second%20secret%2F%2B%26 HTTP/"));
+    CHECK(chat.find("Authorization: Bearer primary-secret\r\n") != std::string::npos);
+    CHECK(chat.find("X-Extra: v-second secret/+&\r\n") != std::string::npos);
+    CHECK(chat.find("X-Affinity: session-9\r\n") != std::string::npos);
+    CHECK(chat.find("Accept: text/plain\r\n") != std::string::npos && chat.find("text/event-stream") == std::string::npos);
+    CHECK(toLower(chat).find("referer") == std::string::npos);  // "" drops one of pocket's own
+    CHECK(startsWith(server.requests[1], "GET /v1/models?api-version=2026-01-01&token="));
+    CHECK(server.requests[2].find("X-Custom-Key: primary-secret\r\n") != std::string::npos);
+    CHECK(server.requests[2].find("Authorization") == std::string::npos);
+    // An unset reference is reported by name before anything is sent.
+    p.headers = {{"X-Extra", "${POCKET_SURELY_UNSET_NAME}"}};
+    auto r = chatRequest(req, {});
+    CHECK(!r.ok && r.error.find("POCKET_SURELY_UNSET_NAME") != std::string::npos);
+    rmRf(dir);
+    return "";
+}
+
+TEST(transport_Large_Bodies_Are_Sent_Without_Waiting) {
+    std::string dir = makeTempDir("pocket-http-expect");
+    HomeGuard hg(dir);
+    // The fixture never answers "100 Continue", like most model servers.
+    LocalServer server({http("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")});
+    auto req = requestFor(server);
+    req.messages[0].content.assign(3 << 20, 'x');
+    int64_t t0 = nowMs();
+    CHECK(chatRequest(req, {}).ok);
+    const int64_t took = nowMs() - t0;
+    server.join();
+    CHECK(toLower(server.requests[0].substr(0, 2000)).find("expect:") == std::string::npos);
+    CHECK(took < 900);  // curl would hold the body back for a full second
+    rmRf(dir);
+    return "";
+}
+
+TEST(transport_Long_Streams_Are_Not_Cut_By_Their_Framing) {
+    std::string dir = makeTempDir("pocket-http-long");
+    HomeGuard hg(dir);
+    // 9 MB of framing around a 60 kB answer, one broken emoji in the middle.
+    std::string stream;
+    const std::string pad(280, 'p');
+    for (int i = 0; i < 30000; ++i)
+        stream += "data: {\"id\":\"" + pad + "\",\"choices\":[{\"delta\":{\"content\":\"" +
+                  std::string(i == 15000 ? "\\ud83d!" : "ab") + "\"}}]}\n\n";
+    stream += "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    LocalServer server({http(stream)});
+    auto r = chatRequest(requestFor(server), {});
+    if (!r.ok) return r.error;
+    CHECK(r.value.text.size() == 2 * 29999 + 4 && r.value.text.find("\xEF\xBF\xBD!") != std::string::npos);
+    rmRf(dir);
+    return "";
+}
+
+TEST(transport_Rejected_Reasoning_Is_Dropped_Not_Blamed_On_The_Model) {
+    std::string dir = makeTempDir("pocket-http-replay");
+    HomeGuard hg(dir);
+    CHECK(ensureDir(stateDir(), 0700).ok);
+    const std::string ok = "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":5}}}\n\n"
+                           "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+                           "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"fine\"}}\n\n"
+                           "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n"
+                           "data: {\"type\":\"message_stop\"}\n\n";
+    LocalServer server({http(R"({"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}})", 400),
+                        http(ok), http(ok)});
+    auto req = requestFor(server);
+    req.model.provider.protocol = "anthropic";
+    req.model.model = "claude-opus-5-6";
+    req.thinking = "medium";
+    ChatMessage earlier{"assistant", "earlier answer", {}, ""};
+    earlier.replay = json::Object{{"model", "fixture:claude-opus-5-6"},
+                                  {"thinking", json::Array{json::Object{{"type", "thinking"}, {"thinking", ""}, {"signature", "bound"}}}}};
+    req.messages = {{"user", "q", {}, ""}, earlier, {"user", "next", {}, ""}};
+    auto r = chatRequest(req, {});
+    if (!r.ok) return r.error;
+    CHECK(r.value.text == "fine" && r.value.replayDropped);
+    CHECK(brainQuirks("fixture:claude-opus-5-6").empty());  // nothing learned: the model is fine
+    req.messages.erase(req.messages.begin() + 1);
+    req.messages.erase(req.messages.begin());
+    r = chatRequest(req, {});
+    CHECK(r.ok && !r.value.replayDropped);
+    server.join();
+    CHECK(startsWith(server.requests[0], "POST /v1/messages HTTP/"));
+    CHECK(server.requests[0].find("\"signature\":\"bound\"") != std::string::npos);
+    CHECK(server.requests[1].find("bound") == std::string::npos && server.requests[1].find("earlier answer") != std::string::npos);
+    CHECK(server.requests[1].find("\"adaptive\"") != std::string::npos);  // still thinking
+    rmRf(dir);
+    return "";
+}
+
+TEST(transport_Refusals_Name_The_Reason) {
+    std::string dir = makeTempDir("pocket-http-refusal");
+    HomeGuard hg(dir);
+    LocalServer server({http(R"({"type":"message","model":"claude-opus-5-6","content":[],"stop_reason":"refusal",
+        "stop_details":{"type":"refusal","category":"cyber","explanation":"declined by a safety classifier"},"usage":{"input_tokens":9,"output_tokens":0}})"),
+        http("data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n")});
+    auto req = requestFor(server);
+    req.model.provider.protocol = "anthropic";
+    auto r = chatRequest(req, {});
+    CHECK(!r.ok && r.error.find("declined") != std::string::npos);
+    CHECK(r.error.find("cyber: declined by a safety classifier") != std::string::npos);
+    req.model.provider.protocol = "openai";
+    r = chatRequest(req, {});
+    CHECK(!r.ok && r.error.find("declined") != std::string::npos);
+    rmRf(dir);
+    return "";
+}
+
+TEST(transport_Anthropic_Base_Works_With_And_Without_Version) {
+    std::string dir = makeTempDir("pocket-http-version");
+    HomeGuard hg(dir);
+    const std::string answer = R"({"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"})";
+    LocalServer server({http(answer), http(answer), http(R"({"data":[]})"), http(answer)});
+    auto req = requestFor(server);
+    req.model.provider.protocol = "anthropic";
+    const std::string root = server.url.substr(0, server.url.size() - 3);
+    CHECK(chatRequest(req, {}).ok);
+    req.model.provider.baseUrl = root + "/coding/";
+    CHECK(chatRequest(req, {}).ok);
+    (void)fetchModelsBody(req.model.provider, 2000);
+    req.model.provider.baseUrl = root + "/anthropic/v1beta";
+    CHECK(chatRequest(req, {}).ok);
+    server.join();
+    CHECK(startsWith(server.requests[0], "POST /v1/messages "));
+    CHECK(startsWith(server.requests[1], "POST /coding/v1/messages ") && startsWith(server.requests[2], "GET /coding/v1/models "));
+    CHECK(startsWith(server.requests[3], "POST /anthropic/v1beta/messages "));
     rmRf(dir);
     return "";
 }

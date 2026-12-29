@@ -847,14 +847,8 @@ void Agent::recordResponse(const ChatResponse& response, long elapsedMs, const R
     // Subscription-backed Codex usage is not metered dollar spend.
     if (m && m->provider.protocol == "codex") { stats_.costSeen = true; return; }
     double cost = response.cost;
-    // Unreported cost is estimated from catalog list prices (cached input
-    // at a quarter of list), and flagged as an estimate in the UI.
-    if (cost < 0 && m && m->inPrice >= 0 && m->outPrice >= 0 && response.inTokens >= 0) {
-        long hit = std::clamp(response.cacheHit, 0L, response.inTokens);
-        cost = ((double)(response.inTokens - hit) * m->inPrice + (double)hit * m->inPrice / 4 +
-                (double)std::max(0L, response.outTokens) * m->outPrice) / 1e6;
-        stats_.costEstimated = true;
-    }
+    // Unreported cost is estimated from list prices and flagged as such.
+    if (cost < 0 && m && (cost = listCost(m->options, response)) >= 0) stats_.costEstimated = true;
     if (cost < 0 && m && isLoopbackHttp(m->provider.baseUrl) &&
         (m->provider.name == "ollama" || m->provider.name == "lmstudio" || m->provider.name == "llamacpp")) cost = 0;
     if (cost >= 0) {

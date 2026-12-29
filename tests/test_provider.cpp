@@ -1,6 +1,8 @@
 // PocketHarness tests - provider bodies, SSE, streaming, cache usage.
 #include "mini.h"
 
+#include <cmath>
+
 #include "../src/provider.h"
 
 using namespace pocket;
@@ -90,7 +92,7 @@ TEST(provider_Anthropic_Body) {
     req.tools = {{"read", "reads", R"({"type":"object"})"}};
     req.thinking = "low";
     json::Value b = buildAnthropicBody(req);
-    CHECK_EQ(b.at("system").asStr(), std::string("sys"));
+    CHECK_EQ(b.at("system").at(0).at("text").asStr(), std::string("sys"));
     CHECK_EQ(b.at("messages").at(1).at("content").at(0).at("type").asStr(),
              std::string("tool_use"));
     CHECK_EQ(b.at("messages").at(2).at("content").at(0).at("type").asStr(),
@@ -302,6 +304,8 @@ TEST(provider_Model_Options_And_Thinking_Budgets) {
     b = buildOpenAiBody(req);
     CHECK(!b.has("stream_options") && !b.has("reasoning_effort"));
     req.model = mkModel();
+    req.model.provider.protocol = "anthropic";
+    req.messages = {{"user", "hi", {}, ""}};
     req.maxTokens = 1500;
     for (const char* level : {"minimal", "low", "medium", "high", "xhigh", "max"}) {
         req.thinking = level;
@@ -313,7 +317,297 @@ TEST(provider_Model_Options_And_Thinking_Budgets) {
     b = buildAnthropicBody(req);
     CHECK_EQ(b.at("thinking").at("type").asStr(), std::string("adaptive"));
     CHECK_EQ(b.at("output_config").at("effort").asStr(), std::string("max"));
-    CHECK(b.has("cache_control"));
+    CHECK(b.at("messages").at(0).at("content").at(0).has("cache_control"));
+    return "";
+}
+
+namespace {
+ResolvedModel claude(const std::string& id, const std::string& provider = "anthropic") {
+    return resolveModel(defaultConfig(), provider + ":" + id).value;
+}
+
+size_t countMarks(const json::Value& v) {
+    size_t n = v.has("cache_control") ? 1 : 0;
+    for (const auto& e : v.asArr()) n += countMarks(e);
+    for (const auto& [k, e] : v.asObj()) n += countMarks(e);
+    return n;
+}
+
+json::Value withoutMarks(json::Value v) {
+    if (v.isArr()) for (auto& e : v.asArr()) e = withoutMarks(std::move(e));
+    if (v.isObj()) {
+        v.asObj().erase("cache_control");
+        for (auto& [k, e] : v.asObj()) e = withoutMarks(std::move(e));
+    }
+    return v;
+}
+}  // namespace
+
+TEST(provider_Claude_Traits_From_Model_Ids) {
+    struct Case { const char* id; bool effort, xhigh, unasked, canDisable, binds; };
+    for (const Case& c : {
+             Case{"claude-3-5-sonnet-20241022", false, false, false, false, false},
+             Case{"claude-opus-4-20250514", false, false, false, false, false},
+             Case{"claude-opus-4-1-20250805", false, false, false, false, false},
+             Case{"claude-sonnet-4-5@20250929", false, false, false, false, false},
+             Case{"claude-2.1", false, false, false, false, false},
+             Case{"claude-instant-1.2", false, false, false, false, false},
+             Case{"claude-sonnet-4-6", true, false, false, false, false},
+             Case{"anthropic/claude-opus-4.7", true, true, false, false, false},
+             Case{"us.anthropic.claude-opus-4-7-v1:0", true, true, false, false, false},
+             Case{"claude-opus-5-v1:0", true, true, true, true, false},
+             Case{"claude-sonnet-5", true, true, true, true, false},
+             Case{"claude-fable-5", true, true, true, false, false},
+             Case{"claude-fable-5-1", true, true, true, false, true},
+             Case{"claude-haiku-5-5", true, true, true, true, true},
+             Case{"claude-opus-5-6", true, true, true, false, true},
+             Case{"~anthropic/claude-opus-latest", true, true, true, false, true}}) {
+        const auto t = claudeTraits(c.id);
+        if (!t.claude || t.effort != c.effort || t.xhigh != c.xhigh || t.thinksUnasked != c.unasked ||
+            t.canDisable != c.canDisable || t.bindsReplay != c.binds) return std::string("wrong traits for ") + c.id;
+    }
+    CHECK(!claudeTraits("glm-5.3-flash").claude && !claudeTraits("glm-5.3-flash").effort);
+    return "";
+}
+
+TEST(provider_Claude_Thinking_Follows_The_Model_Generation) {
+    ChatRequest req;
+    req.messages = {{"user", "hi", {}, ""}};
+    req.maxTokens = 32000;
+    // Up to 4.5: a token budget. 4.6 and later reject that and take an effort.
+    req.model = claude("claude-haiku-4-5");
+    req.thinking = "high";
+    auto b = buildAnthropicBody(req);
+    CHECK(b.at("thinking").at("budget_tokens").asInt() == 16000 && !b.has("output_config"));
+    req.model = claude("claude-sonnet-4-6");
+    req.thinking = "xhigh";  // a level that arrived one version later
+    b = buildAnthropicBody(req);
+    CHECK(b.at("thinking").at("type").asStr() == "adaptive" && !b.at("thinking").has("budget_tokens"));
+    CHECK(b.at("output_config").at("effort").asStr() == "high" && !b.at("thinking").has("display"));
+    req.model = claude("claude-opus-5-6");
+    b = buildAnthropicBody(req);
+    CHECK(b.at("output_config").at("effort").asStr() == "xhigh");
+    // These stream empty thinking unless a summary is asked for.
+    CHECK(b.at("thinking").at("display").asStr() == "summarized");
+    // Off: silence where silence means off, otherwise the cheapest accepted form.
+    req.thinking = "off";
+    b = buildAnthropicBody(req);
+    CHECK(!b.has("thinking") && b.at("output_config").at("effort").asStr() == "low");
+    req.model = claude("claude-haiku-5-5");
+    b = buildAnthropicBody(req);
+    CHECK(b.at("thinking").at("type").asStr() == "disabled" && !b.has("output_config"));
+    req.model = claude("claude-opus-4-7");
+    b = buildAnthropicBody(req);
+    CHECK(!b.has("thinking") && !b.has("output_config"));
+    // Another vendor's model behind the same protocol keeps the budget form.
+    req.model = claude("MiniMax-M2.7", "minimax");
+    req.thinking = "low";
+    CHECK(buildAnthropicBody(req).at("thinking").at("type").asStr() == "enabled");
+    // An explicit setting beats the model id.
+    req.model = claude("claude-opus-5-6");
+    req.model.options.reasoning = "budget";
+    CHECK(buildAnthropicBody(req).at("thinking").at("type").asStr() == "enabled");
+    return "";
+}
+
+TEST(provider_Cache_Marks_Move_Without_Rewriting_The_Prefix) {
+    // The whole point of a marker: everything before it must be byte-identical
+    // on the next request. Compare a conversation with its own continuation.
+    for (const char* wire : {"anthropic", "openrouter"}) {
+        const bool anthropic = std::string(wire) == "anthropic";
+        ChatRequest req;
+        req.model = anthropic ? claude("claude-opus-5-6") : claude("anthropic/claude-opus-5.6", "openrouter");
+        req.system = "stable system";
+        req.tools = {{"read", "reads", R"({"type":"object"})"}, {"bash", "runs", R"({"type":"object"})"}};
+        req.thinking = "medium";
+        auto build = [&] { return anthropic ? buildAnthropicBody(req) : buildOpenAiBody(req, true); };
+        ChatMessage withImage{"user", "look", {}, ""};
+        withImage.images = {{"image/png", "QUJD"}};
+        std::vector<ChatMessage> all = {{"user", "first", {}, ""},
+                                        {"assistant", "", {{"a", "read", "{}"}, {"b", "read", "{}"}}, ""},
+                                        {"tool", "one", {}, "a"}, {"tool", "two", {}, "b"},
+                                        {"assistant", "done", {}, ""}, withImage,
+                                        {"assistant", "", {{"c", "bash", "{}"}}, ""}, {"tool", "", {}, "c"}};
+        std::string before;
+        for (size_t n = 1; n <= all.size(); ++n) {
+            if (all[n - 1].role == "assistant" || (n < all.size() && all[n].role == "tool")) continue;  // never sent like that
+            req.messages.assign(all.begin(), all.begin() + (long)n);
+            const auto body = build();
+            // One marker ends the stable part, one ends the conversation.
+            if (countMarks(body) != 2) return std::string(wire) + ": wrong number of markers at " + std::to_string(n);
+            const auto& last = body.at("messages").at(body.at("messages").size() - 1);
+            if (n < all.size() && !countMarks(last)) return std::string(wire) + ": the newest message is not marked";
+            std::string now = json::stringify(withoutMarks(body.at("messages")));
+            now.pop_back();  // the closing bracket
+            if (!before.empty() && !startsWith(now, before)) return std::string(wire) + ": prefix changed at " + std::to_string(n);
+            before = now;
+        }
+    }
+    return "";
+}
+
+TEST(provider_Cache_Marks_Only_Where_They_Are_Understood) {
+    ChatRequest req;
+    req.system = "stable system";
+    req.messages = {{"user", "hi", {}, ""}};
+    auto marks = [&](const ResolvedModel& m) {
+        req.model = m;
+        return countMarks(m.provider.protocol == "anthropic" ? buildAnthropicBody(req) : buildOpenAiBody(req, true));
+    };
+    CHECK(marks(claude("claude-opus-5-6")) == 2 && marks(claude("MiniMax-M2.7", "minimax")) == 2);
+    CHECK(marks(claude("anthropic/claude-sonnet-5", "openrouter")) == 2 && marks(claude("qwen/qwen4-coder", "openrouter")) == 2);
+    // Automatic caching everywhere else; a strict server may reject the field.
+    CHECK(marks(claude("z-ai/glm-5.3", "openrouter")) == 0 && marks(claude("gpt-6", "openai")) == 0 && marks(mkModel()) == 0);
+    CHECK(buildOpenAiBody(req).at("messages").at(0).at("content").isStr());
+    ResolvedModel gateway = mkModel();
+    gateway.options.explicitCache = true;
+    CHECK(marks(gateway) == 2);
+    ResolvedModel uncached = claude("claude-opus-5-6");
+    uncached.options.promptCache = false;
+    CHECK(marks(uncached) == 0);
+    // Writing a cache entry costs extra: not for a prefix nobody asks for again.
+    req.reusePrefix = false;
+    CHECK(marks(claude("claude-opus-5-6")) == 0);
+    req.reusePrefix = true;
+    ResolvedModel hour = claude("claude-opus-5-6");
+    hour.options.cacheTtl = "1h";
+    req.model = hour;
+    const auto b = buildAnthropicBody(req);
+    CHECK(b.at("system").at(0).at("cache_control").at("ttl").asStr() == "1h");
+    CHECK(b.at("messages").at(0).at("content").at(0).at("cache_control").at("ttl").asStr() == "1h");
+    return "";
+}
+
+TEST(provider_Session_Pin_Uses_What_The_Host_Documents) {
+    ChatRequest req;
+    req.messages = {{"user", "hi", {}, ""}};
+    req.sessionTag = "s-1";
+    auto field = [&](const std::string& provider, const std::string& name) {
+        req.model = claude("some-model", provider);
+        return buildOpenAiBody(req).at(name).asStr();
+    };
+    CHECK(field("openrouter", "session_id") == "s-1" && field("openai", "prompt_cache_key") == "s-1");
+    CHECK(field("moonshot", "prompt_cache_key") == "s-1" && field("fireworks", "prompt_cache_key") == "s-1");
+    CHECK(field("groq", "prompt_cache_key").empty() && field("xai", "prompt_cache_key").empty());  // xAI takes a header
+    req.model = claude("some-model", "groq");
+    req.model.provider.sessionKey = "user";
+    CHECK(buildOpenAiBody(req).at("user").asStr() == "s-1");
+    req.model.options.promptCache = false;
+    CHECK(!buildOpenAiBody(req).has("user"));
+    return "";
+}
+
+TEST(provider_Body_Settings_Win_Over_Pockets_Own) {
+    ChatRequest req;
+    req.model = mkModel();
+    req.messages = {{"user", "hi", {}, ""}};
+    req.model.options.body = json::parse(R"({"temperature":0.2,"stream_options":null,"provider":{"sort":"price"}})").value;
+    auto b = buildOpenAiBody(req);
+    CHECK(b.at("temperature").asNum() == 0.2 && !b.has("stream_options") && b.at("provider").at("sort").asStr() == "price");
+    CHECK(b.at("messages").size() == 1);
+    req.model.provider.protocol = "anthropic";
+    CHECK(buildAnthropicBody(req).at("temperature").asNum() == 0.2);
+    return "";
+}
+
+TEST(provider_Unsupported_Effort_Levels_Use_The_Nearest_One) {
+    ChatRequest req;
+    req.model = mkModel();
+    req.messages = {{"user", "hi", {}, ""}};
+    req.model.options.efforts = "low,medium,high";
+    auto sent = [&](const char* level) {
+        req.thinking = level;
+        return buildOpenAiBody(req).at("reasoning_effort").asStr();
+    };
+    CHECK(sent("max") == "high" && sent("xhigh") == "high" && sent("medium") == "medium" && sent("minimal") == "low");
+    // Off is silence on an unknown host. OpenAI thinks when told nothing.
+    CHECK(sent("off").empty());
+    req.model = claude("gpt-6", "openai");
+    CHECK(sent("off") == "none");
+    req.model.options.efforts = "minimal,low,high";
+    CHECK(sent("off") == "minimal" && sent("medium") == "low");
+    return "";
+}
+
+TEST(provider_Gemini_Signatures_Return_With_Their_Calls) {
+    OpenAiStreamAcc acc;
+    acc.feed(json::parse(R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"g1","function":{"name":"read","arguments":"{}"},
+        "extra_content":{"google":{"thought_signature":"sig-1"}}}]},"finish_reason":"tool_calls"}]})").value);
+    auto r = acc.finish();
+    CHECK(r.calls.size() == 1 && r.calls[0].extra.at("google").at("thought_signature").asStr() == "sig-1");
+    ChatRequest req;
+    req.model = claude("gemini-3.1-pro", "gemini");
+    ChatMessage own{"assistant", "", {{"g1", "read", "{}"}}, ""};
+    own.replay = json::Object{{"model", "gemini:gemini-3.1-pro"}, {"tool_extra", json::Object{{"g1", r.calls[0].extra}}}};
+    ChatMessage foreign{"assistant", "", {{"f1", "read", "{}"}, {"f2", "read", "{}"}}, ""};
+    req.messages = {{"user", "go", {}, ""}, own, {"tool", "r", {}, "g1"}, foreign, {"tool", "r", {}, "f1"}, {"tool", "r", {}, "f2"}};
+    auto signature = [&](const json::Value& body, size_t message, size_t call) {
+        return body.at("messages").at(message).at("tool_calls").at(call).at("extra_content").at("google").at("thought_signature").asStr();
+    };
+    auto b = buildOpenAiBody(req);
+    CHECK_EQ(signature(b, 1, 0), std::string("sig-1"));
+    // A turn another model produced has none; the first call must say so.
+    CHECK_EQ(signature(b, 3, 0), std::string("skip_thought_signature_validator"));
+    CHECK(signature(b, 3, 1).empty());
+    // Nobody else ever sees the field.
+    req.model = mkModel();
+    b = buildOpenAiBody(req);
+    CHECK(signature(b, 1, 0).empty() && signature(b, 3, 0).empty());
+    return "";
+}
+
+TEST(provider_Wire_Errors_Keep_The_Upstream_Reason) {
+    auto error = [](const char* text) { return wireError(json::parse(text).value); };
+    CHECK(error(R"({"error":null,"choices":[]})").empty() && error(R"({"error":{}})").empty() && error(R"({"error":false})").empty());
+    CHECK_EQ(error(R"({"error":"model not loaded"})"), std::string("model not loaded"));
+    CHECK_EQ(error(R"([{"error":{"message":"bad key","code":400}}])"), std::string("bad key"));
+    const std::string routed = error(R"({"error":{"message":"Provider returned error","code":400,"metadata":{"provider_name":"Anthropic",
+        "raw":"{\"type\":\"error\",\"error\":{\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}"}}})");
+    CHECK_EQ(routed, std::string("Provider returned error (Anthropic: prompt is too long: 210000 tokens > 200000 maximum)"));
+    // An explicit null is a normal chunk, not a failure.
+    OpenAiStreamAcc acc;
+    acc.feed(json::parse(R"({"error":null,"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})").value);
+    auto r = acc.finish();
+    CHECK(r.error.empty() && r.text == "ok");
+    return "";
+}
+
+TEST(provider_Context_Overflow_Is_Recognized) {
+    struct Case { const char* text; long limit; };
+    for (const Case& c : {
+             Case{"HTTP 400: prompt is too long: 208310 tokens > 200000 maximum", 200000},
+             Case{"HTTP 400: input length and `max_tokens` exceed context limit: 190000 + 21333 > 200000, decrease input length", 200000},
+             Case{"HTTP 400: This model's maximum context length is 131,072 tokens. However, you requested 140000 tokens", 131072},
+             Case{"HTTP 400: the request exceeds the available context size (32768 tokens), try increasing it", 32768},
+             Case{"HTTP 400: The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).", 1048576},
+             Case{"HTTP 400: Invalid request: Your request exceeded model token limit: 262144 (requested: 300000)", 262144},
+             Case{"HTTP 413: Request too large", -1}, Case{"context_length_exceeded", -1}}) {
+        if (!isContextOverflow(c.text)) return std::string("not recognized: ") + c.text;
+        if (contextLimitFromError(c.text) != c.limit) return std::string("wrong limit: ") + c.text;
+    }
+    for (const char* other : {"HTTP 429: too many tokens per minute, context length unaffected", "HTTP 401: invalid key",
+                              "HTTP 400: max_tokens is too large", "cancelled", ""})
+        if (isContextOverflow(other)) return std::string("mistaken for an overflow: ") + other;
+    return "";
+}
+
+TEST(provider_List_Cost_Prices_Cache_Traffic) {
+    ModelOptions o;
+    Usage u;
+    u.inTokens = 1000000;
+    u.outTokens = 100000;
+    CHECK(listCost(o, u) == -1);
+    o.inPrice = 4;
+    o.outPrice = 20;
+    CHECK(std::fabs(listCost(o, u) - 6) < 1e-9);
+    u.cacheHit = 800000;
+    u.cacheWrite = 100000;
+    CHECK(std::fabs(listCost(o, u) - (0.1 * 4 + 0.8 * 1 + 0.1 * 5 + 2)) < 1e-9);  // estimated cache prices
+    o.cacheReadPrice = 0.2;
+    o.cacheWritePrice = 8;
+    CHECK(std::fabs(listCost(o, u) - (0.1 * 4 + 0.8 * 0.2 + 0.1 * 8 + 2)) < 1e-9);
+    u.inTokens = -1;
+    CHECK(listCost(o, u) == -1);
     return "";
 }
 
@@ -323,7 +617,10 @@ TEST(provider_Usage_Denominators_And_Stream_Errors) {
     CHECK(r.ok && r.value.cacheHit == 200 && r.value.cacheMiss == 800);
     v = json::parse(R"({"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":50,"cache_creation_input_tokens":200,"cache_read_input_tokens":750,"output_tokens":10}})");
     r = parseAnthropicResponse(v.value);
-    CHECK(r.ok && r.value.inTokens == 1000 && r.value.cacheMiss == 250);
+    CHECK(r.ok && r.value.inTokens == 1000 && r.value.cacheMiss == 250 && r.value.cacheWrite == 200);
+    v = json::parse(R"({"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1000,"cached_tokens":600}})");
+    r = parseOpenAiResponse(v.value);  // Moonshot reports it at the top level
+    CHECK(r.ok && r.value.cacheHit == 600 && r.value.cacheMiss == 400 && r.value.cacheWrite == -1);
     OpenAiStreamAcc a;
     a.feed(json::parse(R"({"choices":[{"delta":{"tool_calls":[{"index":1e300}]}}]})").value);
     CHECK(!a.error.empty() && a.pend.empty());

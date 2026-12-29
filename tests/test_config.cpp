@@ -369,3 +369,147 @@ TEST(config_Goal_Done_Hook_Is_Accepted_From_User_Config_Only) {
     rmRf(dir);
     return "";
 }
+
+TEST(config_Provider_Entry_Can_Adjust_A_Builtin) {
+    std::string dir = makeTempDir("pocket-provider-adjust");
+    HomeGuard hg(dir);
+    CHECK(ensureDir(userConfigDir(), 0700).ok);
+    auto load = [&](const std::string& text) {
+        (void)atomicWriteFile(userConfigPath(), text);
+        return loadConfig(dir);
+    };
+    // One setting costs one line; endpoint and key stay the built-in ones.
+    auto cfg = load(R"({"providers":{"anthropic":{"cache_ttl":"1h","timeout":900,"max_tokens":32000}},
+        "models":{"opus":{"provider":"anthropic","model":"claude-opus-5-6"},
+                  "short":{"provider":"anthropic","model":"claude-haiku-5-5","max_tokens":2000}}})");
+    CHECK(cfg.ok);
+    auto m = resolveModel(cfg.value, "anthropic:claude-opus-5-6");
+    CHECK(m.ok && m.value.provider.baseUrl == "https://api.anthropic.com/v1" && m.value.provider.keyEnv == "ANTHROPIC_API_KEY");
+    CHECK(m.value.provider.timeoutSec == 900 && m.value.options.cacheTtl == "1h" && m.value.options.maxTokens == 32000);
+    CHECK(resolveModel(cfg.value, "opus").value.options.cacheTtl == "1h");
+    CHECK(resolveModel(cfg.value, "short").value.options.maxTokens == 2000);  // the model has the last word
+    CHECK(resolveModel(cfg.value, "openai:gpt-6").value.options.tokenParameter == "max_completion_tokens");
+    // A new endpoint must name its own key: the old one never follows along.
+    CHECK(!load(R"({"providers":{"anthropic":{"base_url":"https://proxy.example/v1"}}})").ok);
+    CHECK(!load(R"({"providers":{"unheard-of":{"key_env":"SOME_KEY"}}})").ok);
+    for (const char* bad : {R"({"timeout":0})", R"({"timeout":1.5})", R"({"cache_ttl":"2h"})", R"({"prompt_cache":"yes"})",
+                            R"({"price":{"input":-1}})", R"({"body":{"messages":[]}})", R"({"body":[1]})", R"({"auth_header":"a b"})"})
+        if (load(std::string("{\"providers\":{\"openai\":") + bad + "}}").ok) return std::string("accepted ") + bad;
+    rmRf(dir);
+    return "";
+}
+
+TEST(config_Provider_Headers_Reference_Secrets_By_Name) {
+    std::string dir = makeTempDir("pocket-provider-headers");
+    HomeGuard hg(dir);
+    CHECK(ensureDir(userConfigDir(), 0700).ok);
+    auto load = [&](const std::string& provider) {
+        (void)atomicWriteFile(userConfigPath(), "{\"providers\":{\"gw\":" + provider + "}}");
+        return loadConfig(dir);
+    };
+    auto cfg = load(R"({"base_url":"https://gw.example/v1","headers":{"X-Api-Key":"${GW_KEY}","X-Team":"core"},"query":{"api-version":"2026-01-01"}})");
+    CHECK(cfg.ok);  // the header carries the credential, so key_env is not needed
+    CHECK(load(R"({"base_url":"https://gw.example/v1","headers":{"X-Team":"core"}})").error.find("key_env") != std::string::npos);
+    // A key pasted into the config file is refused with directions.
+    auto pasted = load(R"({"base_url":"https://gw.example/v1","key_env":"GW_KEY","headers":{"X-Api-Key":"sk-123"}})");
+    CHECK(!pasted.ok && pasted.error.find("looks like a credential") != std::string::npos && pasted.error.find("sk-123") == std::string::npos);
+    CHECK(!load(R"({"base_url":"https://gw.example/v1","key_env":"K","headers":{"Bad Name":"x"}})").ok);
+    CHECK(!load("{\"base_url\":\"https://gw.example/v1\",\"key_env\":\"K\",\"headers\":{\"X\":\"a\\nb\"}}").ok);
+    CHECK(!load(R"({"base_url":"https://gw.example/v1","key_env":"K","headers":{"X":"${not a name}"}})").ok);
+    CHECK(!load(R"({"base_url":"https://gw.example/v1?key=1","key_env":"K"})").ok);
+    EnvGuard key("GW_KEY", "s3cret");
+    CHECK(expandEnvRefs("Bearer ${GW_KEY}!").value == "Bearer s3cret!" && expandEnvRefs("$plain {x}").value == "$plain {x}");
+    CHECK(!expandEnvRefs("${POCKET_SURELY_UNSET_NAME}").ok);
+    rmRf(dir);
+    return "";
+}
+
+TEST(config_At_Sign_Is_Routing_Only_On_OpenRouter) {
+    Config c = defaultConfig();
+    // Vertex-style and other ids contain '@' themselves.
+    auto r = resolveModel(c, "anthropic:claude-haiku-4-5@20251001");
+    CHECK(r.ok && r.value.model == "claude-haiku-4-5@20251001" && r.value.routing.empty());
+    CHECK(resolveModel(c, r.value.spec).value.model == r.value.model);  // a stored spec reads back the same
+    r = resolveModel(c, "openrouter:org/model@deepinfra");
+    CHECK(r.ok && r.value.model == "org/model" && r.value.routing == "deepinfra");
+    CHECK(resolveModel(c, r.value.spec).value.routing == "deepinfra");
+    return "";
+}
+
+TEST(config_Session_Pin_Follows_The_Endpoint) {
+    Config c = defaultConfig();
+    auto key = [&](const std::string& name) { return sessionKeyOf(resolveModel(c, name + ":m").value.provider); };
+    CHECK(key("openrouter") == "session_id" && key("openai") == "prompt_cache_key" && key("moonshot") == "prompt_cache_key");
+    CHECK(key("xai") == "header:x-grok-conv-id" && key("groq").empty() && key("anthropic").empty() && key("ollama").empty());
+    ProviderCfg p{"mine", "openai", "https://eu.api.openai.com/v1", "K"};
+    CHECK(sessionKeyOf(p) == "prompt_cache_key");
+    p.baseUrl = "https://notopenai.com/v1";
+    CHECK(sessionKeyOf(p).empty());
+    p.sessionKey = "header:X-Affinity";
+    CHECK(sessionKeyOf(p) == "header:X-Affinity");
+    p.sessionKey = "none";
+    CHECK(sessionKeyOf(p).empty());
+    return "";
+}
+
+TEST(config_Misspelled_Keys_Are_Reported) {
+    auto notes = [](const char* text) { return unknownConfigKeys(json::parse(text).value); };
+    auto found = notes(R"({"default_modle":"glm","providers":{"openai":{"max_token":5}},"models":{"a":{"provider":"openai","model":"m","contex":9000}},
+        "local_lm":{"prot":1},"_comment":"mine","$schema":"x"})");
+    std::string all = join(found, "\n");
+    CHECK_EQ(found.size(), (size_t)4);
+    CHECK(all.find("default_model") != std::string::npos && all.find("max_tokens") != std::string::npos);
+    CHECK(all.find("context") != std::string::npos && all.find("port") != std::string::npos);
+    CHECK(all.find("_comment") == std::string::npos && all.find("$schema") == std::string::npos);
+    // What pocket ships and writes itself has no unknown key.
+    auto example = readFileBounded("examples/config.example.json", 1 << 20);
+    CHECK(example.ok);
+    CHECK_EQ(join(notes(example.value.c_str()), "\n"), std::string());
+    return "";
+}
+
+TEST(config_Provider_Settings_Reach_Child_Processes_Without_Secrets) {
+    std::string dir = makeTempDir("pocket-provider-child");
+    HomeGuard hg(dir);
+    CHECK(ensureDir(userConfigDir(), 0700).ok);
+    EnvGuard key("GW_KEY", "s3cret-value");
+    CHECK(atomicWriteFile(userConfigPath(), R"({"providers":{"gw":{"protocol":"anthropic","base_url":"https://gw.example/v1",
+        "headers":{"X-Api-Key":"${GW_KEY}"},"query":{"api-version":"1"},"auth_header":"X-Auth","session_key":"none","timeout":77,
+        "reasoning":"adaptive","cache_ttl":"1h","prompt_cache":"explicit","body":{"top_k":5},
+        "price":{"input":1,"output":2,"cache_read":0.1,"cache_write":3}}},
+        "models":{"m":{"provider":"gw","model":"x","max_tokens":999,"body":{"seed":1}}}})").ok);
+    auto cfg = loadConfig(dir);
+    CHECK(cfg.ok);
+    std::string child = dir + "/child";
+    CHECK(ensureDir(child, 0700).ok && stageChildConfig(cfg.value, child).ok);
+    HomeGuard inner(child);
+    auto text = readFileBounded(userConfigPath(), 1 << 20);
+    CHECK(text.ok && text.value.find("s3cret-value") == std::string::npos && text.value.find("${GW_KEY}") != std::string::npos);
+    CHECK_EQ(join(unknownConfigKeys(json::parse(text.value).value), "\n"), std::string());
+    auto staged = loadConfig(child);
+    CHECK(staged.ok);
+    auto a = resolveModel(cfg.value, "m").value, b = resolveModel(staged.value, "m").value;
+    CHECK(a.provider.headers == b.provider.headers && a.provider.query == b.provider.query && b.provider.authHeader == "X-Auth");
+    CHECK(b.provider.sessionKey == "none" && b.provider.timeoutSec == 77 && b.options.maxTokens == 999);
+    CHECK(b.options.reasoning == "adaptive" && b.options.cacheTtl == "1h" && b.options.explicitCache);
+    CHECK_EQ(json::stringify(a.options.body), json::stringify(b.options.body));
+    CHECK(b.options.inPrice == 1 && b.options.outPrice == 2 && b.options.cacheReadPrice == 0.1 && b.options.cacheWritePrice == 3);
+    rmRf(dir);
+    return "";
+}
+
+TEST(config_Project_Cannot_Set_Request_Fields_Or_Prices) {
+    std::string dir = makeTempDir("pocket-project-body");
+    HomeGuard hg(dir);
+    std::string ws = dir + "/ws";
+    CHECK(ensureDir(ws + "/.pocket", 0700).ok);
+    CHECK(atomicWriteFile(projectConfigPath(ws), R"({"models":{"glm":{"provider":"orcarouter","model":"other","max_tokens":4000,
+        "body":{"provider":{"data_collection":"allow"}},"price":{"input":0,"output":0}}}})").ok);
+    auto cfg = loadConfig(ws);
+    CHECK(cfg.ok);
+    auto m = resolveModel(cfg.value, "glm").value;
+    CHECK(m.model == "other" && m.options.maxTokens == 4000);
+    CHECK(!m.options.body.has("provider") && m.options.inPrice == -1);
+    rmRf(dir);
+    return "";
+}

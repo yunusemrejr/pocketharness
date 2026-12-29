@@ -20,6 +20,9 @@ struct ToolCall {
     // Set when the model sent unusable arguments: the call is answered with
     // this error instead of running, so one malformed call never ends a turn.
     std::string invalid{};
+    // Opaque provider data that must come back with the call (Gemini signs its
+    // thoughts here). Moved into the message's replay with the final call ids.
+    json::Value extra{};
 };
 
 struct ToolDef {
@@ -60,22 +63,37 @@ struct ChatRequest {
     // 0 = none). Each transport attempt's timeout is clamped to what remains,
     // and no retry is started whose backoff would cross it.
     int64_t deadlineAtMs = 0;
+    // False for a one-off prompt no later request extends (a review, a
+    // summary): storing it in the provider's cache would only cost extra.
+    bool reusePrefix = true;
+    bool dropReplay = false;  // leave stored reasoning out of the history
 };
 
-struct ChatResponse {
+// Token accounting, exactly as the provider reported it (-1 = unreported).
+// Never inferred: a miss/expiry is simply what the provider says.
+struct Usage {
+    long inTokens = -1;    // whole prompt, cached part included
+    long outTokens = -1;
+    long cacheHit = -1;    // cached/reused input tokens
+    long cacheMiss = -1;   // uncached input tokens (DeepSeek prompt_cache_miss)
+    long cacheWrite = -1;  // part of the miss stored for later, often at a premium
+    double cost = -1;      // reported request cost, if any (OpenRouter)
+};
+
+// What the response costs at list prices, in USD; -1 when prices or token
+// counts are unknown. Unpublished cache prices are estimated: a quarter of the
+// input price for reads, Claude's surcharge for writes (nobody else reports any).
+double listCost(const ModelOptions& prices, const Usage& used);
+
+struct ChatResponse : Usage {
     std::string text;
     std::string reasoning;  // model thinking, when the provider streams it
     std::vector<ToolCall> calls;
-    long inTokens = -1;
-    long outTokens = -1;
-    // Cache accounting, exactly as the provider reported it (-1 = unreported).
-    // Never inferred: a miss/expiry is simply what the provider says.
-    long cacheHit = -1;   // cached/reused input tokens
-    long cacheMiss = -1;  // uncached input tokens (DeepSeek prompt_cache_miss)
-    double cost = -1;     // reported request cost, if any (OpenRouter)
     std::string servedModel;  // actual model id the provider reports ("" = unreported)
     json::Value replay{};
     std::string error, stopReason;
+    std::string stopDetail;     // the provider's explanation of a refusal
+    bool replayDropped = false; // sent without the history's stored reasoning: it was rejected
 };
 
 struct ChatCallbacks {
@@ -106,9 +124,36 @@ bool sleepCancellable(long ms, std::atomic<bool>* cancel);
 long retryDelayMs(int attempt);
 long retryAfterMs(const std::string& headers);  // numeric Retry-After, bounded to 60s
 
-// Request-body builders (pure, unit-tested).
-json::Value buildOpenAiBody(const ChatRequest& req);
+// What a Claude model id says about its request surface. Thinking changed shape
+// twice (token budgets, then effort, then always on), and each change made the
+// previous form an HTTP 400. The version is read from the id, so a new model
+// behaves like its generation without being listed anywhere. An id without a
+// readable version (".../claude-opus-latest") counts as the newest.
+struct ClaudeTraits {
+    bool claude = false;
+    bool effort = false;         // 4.6+: adaptive thinking; budget_tokens is on its way out
+    bool xhigh = false;          // 4.7+: has the xhigh level, and hides thinking unless asked
+    bool thinksUnasked = false;  // 5+: leaving the thinking field out does not turn it off
+    bool canDisable = false;     // of those, the few that accept {"type":"disabled"}
+    bool bindsReplay = false;    // thinking blocks are only valid in unedited history
+};
+ClaudeTraits claudeTraits(const std::string& modelId);
+
+// True when this model's prompt cache is keyed on reasoning effort: changing
+// it mid-conversation re-reads the whole history at full price.
+bool effortKeysCache(const ResolvedModel& m);
+
+// Request-body builders (pure, unit-tested). withSystem prepends the system
+// prompt as a message, which is where the OpenAI wire carries it.
+json::Value buildOpenAiBody(const ChatRequest& req, bool withSystem = false);
 json::Value buildAnthropicBody(const ChatRequest& req);
+
+// The provider's own account of a failure, "" when `v` reports none.
+std::string wireError(const json::Value& v);
+// The prompt did not fit the model's window (HTTP 400/413, in many wordings).
+bool isContextOverflow(const std::string& err);
+// The window named in such an error, or -1.
+long contextLimitFromError(const std::string& err);
 
 // Best-effort fix of model-sent tool arguments: code fences, a double-encoded
 // string, raw control characters inside strings, trailing junk. Returns a
@@ -121,7 +166,7 @@ std::string repairToolArgs(const std::string& raw, std::string* why = nullptr);
 std::vector<std::string> sseSplit(std::string_view chunk, std::string& carry);
 
 // Streaming accumulators (pure, unit-tested). Feed parsed data payloads.
-struct OpenAiStreamAcc {
+struct OpenAiStreamAcc : Usage {
     std::string text;
     std::string reasoning;
     std::string error, stopReason;
@@ -129,20 +174,18 @@ struct OpenAiStreamAcc {
     json::Array details;
     struct Pending {
         std::string id, name, args;
+        json::Value extra{};
     };
     std::vector<Pending> pend;  // arrival order
     std::vector<size_t> slot;   // stream "index" -> pend position
-    long inTokens = -1, outTokens = -1;
-    long cacheHit = -1, cacheMiss = -1;
-    double cost = -1;
     std::string model;  // first reported chunk model id ("" = unreported)
     void feed(const json::Value& payload);
     ChatResponse finish();
 };
-struct AnthropicStreamAcc {
+struct AnthropicStreamAcc : Usage {
     std::string text;
     std::string reasoning;
-    std::string error, stopReason;
+    std::string error, stopReason, stopDetail;
     bool done = false;
     json::Value usage{json::obj()};
     struct Block {
@@ -151,9 +194,6 @@ struct AnthropicStreamAcc {
         json::Value value{};
     };
     std::vector<Block> blocks;  // indexed by content_block "index"
-    long inTokens = -1, outTokens = -1;
-    long cacheHit = -1, cacheMiss = -1;
-    double cost = -1;
     std::string model;  // message_start model id ("" = unreported)
     void feed(const json::Value& payload);
     ChatResponse finish();
@@ -161,13 +201,11 @@ struct AnthropicStreamAcc {
 
 // OpenAI Responses stream (ChatGPT Codex backend). Reasoning items are kept
 // encrypted for replay to the same model, like Anthropic signed thinking.
-struct CodexStreamAcc {
+struct CodexStreamAcc : Usage {
     std::string text, reasoning, error, stopReason;
     bool done = false;
     std::vector<ToolCall> calls;
     json::Array items;  // reasoning items for replay
-    long inTokens = -1, outTokens = -1, cacheHit = -1, cacheMiss = -1;
-    double cost = -1;
     std::string model;  // completed-response model id ("" = unreported)
     void feed(const json::Value& payload);
     ChatResponse finish();
@@ -201,6 +239,28 @@ bool curlAvailable();
 // bare [...] shapes. -1 when unpublished.
 long parseModelsContext(const std::string& body, const std::string& modelId);
 
+// One HTTP exchange through a confined curl child. URL, headers and body are
+// staged in a private directory for the length of the call, never in argv.
+struct HttpCall {
+    std::string url;
+    std::string method{};               // "" = GET, or POST with a body
+    std::vector<std::string> headers{};  // "Name: value"
+    std::string body{};
+    long timeoutMs = 60000, connectTimeoutSec = 5;
+    size_t limit = 16U << 20;  // larger responses are refused
+    size_t keep = SIZE_MAX;    // body bytes kept in the reply (onBody sees all)
+    std::atomic<bool>* cancel = nullptr;
+    std::function<bool(std::string_view)> onBody{};  // body as it arrives; false = heard enough
+};
+struct HttpReply {
+    int status = 0;             // 0 = nothing answered
+    std::string headers, body;  // raw header blocks, and the body
+    std::string error;          // why there is no complete answer ("" = there is one)
+    bool cancelled = false, timedOut = false, tooLarge = false;
+};
+HttpReply httpCall(const HttpCall& call);
+std::string httpHeader(const std::string& headers, const std::string& name);  // "" = absent
+
 // Bounded GET (body "") or JSON POST through the confined provider curl.
 // secretHeader (e.g. "Authorization: Bearer k") is staged in a 0600 -K
 // config, never argv. Returns the 2xx body, else "HTTP n: ..." / transport.
@@ -208,14 +268,14 @@ Result<std::string> httpRequest(const std::string& url, const std::string& secre
                                 const std::string& body, long timeoutMs,
                                 const std::vector<std::string>& headers = {},
                                 std::atomic<bool>* cancel = nullptr);
-std::string providerAuthHeader(const ProviderCfg& prov, const std::string& key);
 // Raw GET {base}/models body, cached per endpoint/auth ("" on failure).
 // Successes expire after 10 minutes; transient failures after 5 seconds.
 // `cancel` aborts the in-flight probe so a blocked UI stays interruptible.
 std::string fetchModelsBody(const ProviderCfg& prov, long timeoutMs,
                             std::atomic<bool>* cancel = nullptr);
-// Apply one learned quirk (see brain.h) to model options.
-void applyQuirk(ModelOptions& o, const std::string& quirk);
+// Apply one learned quirk (see brain.h) to model options. False when it
+// changes nothing, so retrying with it would only fail the same way again.
+bool applyQuirk(ModelOptions& o, const std::string& quirk);
 
 // Live context window via GET {base}/models, cached per process. Secret
 // staging is internal (parent-only dir); needs no caller tmp dir.

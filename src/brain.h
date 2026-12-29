@@ -76,8 +76,17 @@ double brainHealth(const std::string& routeKey);  // EWMA success, 1 when unknow
 bool brainPreferFast(const std::string& mainRoute, const std::string& fastRoute);
 std::string brainStatus();                        // human summary, one line per provider
 
+// What a rejected request carried, as far as a 400 could be about it.
+struct SentFeatures {
+    std::string tokenParameter = "max_tokens";
+    std::string effort{};    // reasoning level on the wire ("" = none sent)
+    std::string thinking{};  // thinking.type on the wire ("adaptive", "enabled", ...)
+    bool reasoning = false;  // any reasoning knob at all
+    bool replay = false;     // reasoning kept from earlier turns
+    bool cacheMarks = false, cacheTtl = false;
+};
 // Map a provider 400 body to a quirk to learn ("" = nothing recognizable).
-std::string quirkFromError(const std::string& err, bool sentReasoning,
-                           const std::string& tokenParameter);
+// The "..._once" answers change only the retry and are never stored.
+std::string quirkFromError(const std::string& err, const SentFeatures& sent);
 
 }  // namespace pocket

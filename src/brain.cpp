@@ -3,6 +3,7 @@
 #include "brain.h"
 
 #include <fcntl.h>
+#include <string.h>
 #include <sys/file.h>
 #include <unistd.h>
 
@@ -465,23 +466,49 @@ std::string brainStatus() {
     return s.empty() ? "  (nothing learned yet)\n" : s;
 }
 
-std::string quirkFromError(const std::string& err, bool sentReasoning,
-                           const std::string& tokenParameter) {
+namespace {
+// "Unsupported value: 'max'. Supported values are: 'low', 'medium', and
+// 'high'." names what does work. Returns the levels mentioned, comma-joined,
+// without the one that was sent.
+std::string effortsNamed(const std::string& e, const std::string& sent) {
+    std::string out;
+    for (const char* level : {"none", "minimal", "low", "medium", "high", "xhigh", "max"}) {
+        if (sent == level) continue;
+        const size_t len = strlen(level);
+        for (size_t at = e.find(level); at != std::string::npos; at = e.find(level, at + 1)) {
+            auto part = [&](size_t i) { return i < e.size() && (isalnum((unsigned char)e[i]) || e[i] == '_'); };
+            if ((at > 0 && part(at - 1)) || part(at + len)) continue;  // "max_tokens", "xhigh"
+            out += (out.empty() ? "" : ",") + std::string(level);
+            break;
+        }
+    }
+    return out;
+}
+}  // namespace
+
+std::string quirkFromError(const std::string& err, const SentFeatures& sent) {
     if (!startsWith(err, "HTTP 400") && !startsWith(err, "HTTP 422")) return "";
     std::string e = toLower(err);
-    if (e.find("stream_options") != std::string::npos) return "no_stream_usage";
-    if (tokenParameter == "max_completion_tokens" && e.find("max_completion_tokens") != std::string::npos)
-        return "max_tokens";
-    if (tokenParameter == "max_tokens" && e.find("max_completion_tokens") != std::string::npos)
-        return "max_completion_tokens";
-    // A history-shape complaint ("reasoning_content ... must be passed back")
-    // is not a missing capability: retry this request without thinking, learn nothing.
-    if (e.find("passed back") != std::string::npos && e.find("reasoning") != std::string::npos)
-        return "thinking_off_once";
-    if (sentReasoning && (e.find("reasoning") != std::string::npos ||
-                          e.find("thinking") != std::string::npos ||
-                          e.find("effort") != std::string::npos))
-        return "no_reasoning";
+    auto says = [&](const char* text) { return e.find(text) != std::string::npos; };
+    if (says("stream_options")) return "no_stream_usage";
+    if (says("max_completion_tokens"))
+        return sent.tokenParameter == "max_completion_tokens" ? "max_tokens" : "max_completion_tokens";
+    if (sent.cacheMarks && says("cache_control")) return sent.cacheTtl && says("ttl") ? "no_cache_ttl" : "no_cache_marks";
+    // Complaints about the shape of the history are not a missing capability:
+    // retry this one request differently and learn nothing.
+    if ((says("passed back") && says("reasoning")) || says("must start with a thinking block")) return "thinking_off_once";
+    if (sent.replay && (says("signature") || says("encrypted") || says("cannot be modified"))) return "drop_replay_once";
+    // One wrong level is no reason to give up the knob.
+    if (!sent.effort.empty() && says("effort")) {
+        std::string works = effortsNamed(e, sent.effort);
+        if (works.empty() && says(sent.effort.c_str()) && sent.effort != "low" && sent.effort != "medium" && sent.effort != "high")
+            works = "low,medium,high";  // the levels every reasoning API has
+        if (!works.empty()) return "efforts=" + works;
+    }
+    // Claude takes a token budget up to 4.6 and an effort from there on.
+    if (sent.thinking == "enabled" && says("adaptive")) return "adaptive_thinking";
+    if (sent.thinking == "adaptive" && (says("adaptive") || says("effort"))) return "budget_thinking";
+    if (sent.reasoning && (says("reasoning") || says("thinking") || says("effort"))) return "no_reasoning";
     return "";
 }
 

@@ -9,6 +9,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "sandbox.h"
+
 namespace pocket {
 
 std::string userConfigDir() { return homeDir() + "/.config/pocketharness"; }
@@ -61,8 +63,8 @@ Config defaultConfig() {
         {"streamlake", "openai", "https://vanchin.streamlake.ai/api/gateway/coding/v1", "STREAMLAKE_API_KEY"},
         {"xiaomi", "openai", "https://token-plan-sgp.xiaomimimo.com/v1", "XIAOMI_TOKEN_PLAN_SGP_API_KEY"},
         {"stepfun", "openai", "https://api.stepfun.ai/step_plan/v1", "STEPFUN_API_KEY"},
-        {"kimi-coding", "anthropic", "https://api.kimi.com/coding", "KIMI_API_KEY"},
-        {"minimax", "anthropic", "https://api.minimax.io/anthropic", "MINIMAX_API_KEY"},
+        {"kimi-coding", "anthropic", "https://api.kimi.com/coding/v1", "KIMI_API_KEY"},
+        {"minimax", "anthropic", "https://api.minimax.io/anthropic/v1", "MINIMAX_API_KEY"},
         {"minimax-plan", "openai", "https://api.minimax.io/v1", "MINIMAX_TOKEN_PLAN_API_KEY"},
         {"anthropic", "anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"},
         {"openai", "openai", "https://api.openai.com/v1", "OPENAI_API_KEY"},
@@ -71,6 +73,8 @@ Config defaultConfig() {
         {"lmstudio", "openai", "http://127.0.0.1:1234/v1", ""},
         {"llamacpp", "openai", "http://127.0.0.1:8080/v1", ""},
     };
+    for (auto& p : c.providers)
+        if (p.name == "openai") p.defaults.tokenParameter = "max_completion_tokens";
     // Built-in ids + windows verified against live provider /models listings
     // and the OpenRouter catalog (ids must exist; windows must match).
     c.models = {
@@ -99,6 +103,31 @@ bool isLoopbackHttp(const std::string& u) {
     return inet_pton(AF_INET, host.c_str(), &addr) == 1 && (ntohl(addr.s_addr) >> 24) == 127;
 }
 
+bool urlHostIs(const std::string& url, std::string_view domain) {
+    size_t at = url.find("://");
+    if (at == std::string::npos) return false;
+    std::string host = toLower(url.substr(at + 3, url.find_first_of(":/", at + 3) - at - 3));
+    return host == domain || endsWith(host, "." + std::string(domain));
+}
+
+bool isOpenRouter(const ProviderCfg& p) { return p.name == "openrouter" || urlHostIs(p.baseUrl, "openrouter.ai"); }
+bool isOpenAi(const ProviderCfg& p) { return p.name == "openai" || urlHostIs(p.baseUrl, "openai.com"); }
+
+std::string sessionKeyOf(const ProviderCfg& p) {
+    if (!p.sessionKey.empty()) return p.sessionKey == "none" ? "" : p.sessionKey;
+    if (p.protocol != "openai") return "";
+    if (isOpenRouter(p)) return "session_id";
+    if (isOpenAi(p)) return "prompt_cache_key";
+    static constexpr std::pair<const char*, const char*> kDocumented[] = {
+        {"moonshot.ai", "prompt_cache_key"},    {"moonshot.cn", "prompt_cache_key"},
+        {"kimi.com", "prompt_cache_key"},       {"fireworks.ai", "prompt_cache_key"},
+        {"x.ai", "header:x-grok-conv-id"},      {"api.cloudflare.com", "header:x-session-affinity"},
+    };
+    for (const auto& [host, key] : kDocumented)
+        if (urlHostIs(p.baseUrl, host)) return key;
+    return "";
+}
+
 bool validThinking(const std::string& t) {
     return t == "auto" || t == "off" || t == "none" || t == "minimal" || t == "low" ||
            t == "medium" || t == "high" || t == "xhigh" || t == "max" || t == "adaptive";
@@ -110,6 +139,11 @@ const ProviderCfg* findProvider(const Config& c, const std::string& name) {
     for (const auto& p : c.providers)
         if (p.name == name) return &p;
     return nullptr;
+}
+
+// Inverse of resolveModel: '@' only where it would be read back as routing.
+std::string specOf(const ProviderCfg& p, const std::string& model, const std::string& routing) {
+    return p.name + ":" + model + (routing.empty() || !isOpenRouter(p) ? "" : "@" + routing);
 }
 
 bool validEnvName(const std::string& n) {
@@ -129,6 +163,172 @@ bool validProviderUrl(const std::string& u) {
                u.find_first_of("?#") == std::string::npos;
     }
     return isLoopbackHttp(u);
+}
+
+// Keys the parsers below read, for the typo check. Anything else in a config
+// file has no effect, and staying silent about it hides a misspelled setting.
+const std::vector<std::string> kTopKeys = {
+    "default_model", "thinking", "providers", "models", "roles", "hooks", "review", "autonomy", "jev",
+    "working_context_tokens", "tool_network", "bash_timeout", "max_rounds", "output_limit", "disk_budget_gb",
+    "disk_reserve_gb", "max_file_gb", "allow_read", "allow_write", "expose_env", "local_lm"};
+const std::vector<std::string> kOptionKeys = {"max_tokens", "reasoning", "token_parameter", "stream_usage",
+                                              "prompt_cache", "cache_ttl", "body", "price"};
+const std::vector<std::string> kProviderKeys = {"protocol", "base_url", "key_env", "headers", "query",
+                                                "auth_header", "session_key", "timeout"};
+const std::vector<std::string> kModelKeys = {"provider", "model", "routing", "context"};
+const std::vector<std::string> kPriceKeys = {"input", "output", "cache_read", "cache_write"};
+const std::vector<std::string> kLocalLmKeys = {"server", "model", "key_file", "port", "threads", "ctx"};
+
+bool validHeaderName(const std::string& n) {
+    return !n.empty() && n.size() <= 128 &&
+           std::all_of(n.begin(), n.end(), [](unsigned char c) {
+               return isalnum(c) || (c && std::string_view("!#$%&'*+-.^_`|~").find((char)c) != std::string_view::npos);
+           });
+}
+
+// {"Name": "value"} pairs for request headers and query parameters. The config
+// file is not a secret store: a credential is referenced as ${ENV_VAR}, which
+// also keeps it out of the settings staged for recursive pocket processes.
+VoidResult parseNamedValues(const json::Value& v, const std::string& who, NamedValues& dst) {
+    if (!v.isObj()) return VoidResult::Err(who + " must be an object of name -> string");
+    dst.clear();
+    for (const auto& [name, value] : v.asObj()) {
+        if (!value.isStr()) return VoidResult::Err(who + "." + name + " must be a string");
+        const std::string& text = value.asStr();
+        if (!validHeaderName(name)) return VoidResult::Err(who + ": invalid name \"" + name + "\"");
+        if (std::any_of(text.begin(), text.end(), [](unsigned char c) { return c < 32 || c == 127; }))
+            return VoidResult::Err(who + "." + name + " must not contain control characters");
+        for (size_t at = text.find("${"); at != std::string::npos; at = text.find("${", at + 2)) {
+            size_t end = text.find('}', at);
+            if (end == std::string::npos || !validEnvName(text.substr(at + 2, end - at - 2)))
+                return VoidResult::Err(who + "." + name + ": ${...} must name an environment variable");
+        }
+        std::string n = toLower(name);
+        std::replace(n.begin(), n.end(), '-', '_');
+        if (!text.empty() && text.find("${") == std::string::npos &&
+            (looksSecretEnv(n) || endsWith(n, "key") || endsWith(n, "auth") || n == "cookie" ||
+             n.find("authorization") != std::string::npos))
+            return VoidResult::Err(who + "." + name + " looks like a credential: put it in " + userEnvPath() +
+                                   " and write ${ITS_NAME} here");
+        dst.emplace_back(name, text);
+    }
+    return VoidResult::Ok();
+}
+
+// Request options, shared by providers (defaults for all their models) and
+// models. Only keys that are present change `o`.
+VoidResult parseOptions(const json::Value& v, const std::string& who, ModelOptions& o) {
+    auto err = [&](const std::string& text) { return VoidResult::Err(who + ": " + text); };
+    if (v.has("max_tokens")) {
+        double n = v.at("max_tokens").asNum(-1);
+        if (n < 1 || n > 1048576 || n != std::floor(n)) return err("max_tokens must be an integer in 1..1048576");
+        o.maxTokens = (long)n;
+    }
+    if (v.has("reasoning")) {
+        std::string mode = v.at("reasoning").asStr();
+        if (mode != "auto" && mode != "effort" && mode != "budget" && mode != "adaptive" && mode != "none")
+            return err("reasoning must be auto/effort/budget/adaptive/none");
+        o.reasoning = mode;
+    }
+    if (v.has("token_parameter")) {
+        std::string p = v.at("token_parameter").asStr();
+        if (p != "max_tokens" && p != "max_completion_tokens")
+            return err("token_parameter must be max_tokens/max_completion_tokens");
+        o.tokenParameter = p;
+    }
+    if (v.has("stream_usage")) {
+        if (!v.at("stream_usage").isBool()) return err("stream_usage must be a boolean");
+        o.streamUsage = v.at("stream_usage").asBool();
+    }
+    if (v.has("prompt_cache")) {
+        const auto& mode = v.at("prompt_cache");
+        if (!mode.isBool() && mode.asStr() != "explicit") return err("prompt_cache must be true, false or \"explicit\"");
+        o.explicitCache = mode.isStr();
+        o.promptCache = mode.isStr() || mode.asBool();
+    }
+    if (v.has("cache_ttl")) {
+        std::string ttl = v.at("cache_ttl").asStr();
+        if (ttl != "5m" && ttl != "1h") return err("cache_ttl must be \"5m\" or \"1h\"");
+        o.cacheTtl = ttl == "5m" ? "" : ttl;
+    }
+    if (v.has("body")) {
+        const auto& body = v.at("body");
+        if (!body.isObj()) return err("body must be an object of extra request fields");
+        for (const char* owned : {"model", "messages", "system", "tools", "stream", "input", "instructions"})
+            if (body.has(owned)) return err(std::string("body cannot set \"") + owned + "\" (pocket owns it)");
+        json::Object merged = o.body.isObj() ? o.body.asObj() : json::Object{};
+        for (const auto& [key, value] : body.asObj()) merged[key] = value;
+        o.body = std::move(merged);
+    }
+    if (v.has("price")) {
+        const auto& price = v.at("price");
+        if (!price.isObj()) return err("price must be an object: input, output, cache_read, cache_write (USD per 1M tokens)");
+        for (auto [key, dst] : {std::pair{"input", &o.inPrice}, std::pair{"output", &o.outPrice},
+                                std::pair{"cache_read", &o.cacheReadPrice}, std::pair{"cache_write", &o.cacheWritePrice}}) {
+            if (!price.has(key)) continue;
+            double n = price.at(key).asNum(-1);
+            if (n < 0 || n > 1e6) return err(std::string("price.") + key + " must be USD per 1M tokens");
+            *dst = n;
+        }
+    }
+    return VoidResult::Ok();
+}
+
+// A provider entry with base_url is a complete definition. Without it the
+// entry adjusts the built-in of that name, so one setting costs one line. The
+// key never follows an endpoint change implicitly: a new base_url needs its
+// own key_env.
+Result<ProviderCfg> parseProvider(const Config& cfg, const std::string& name, const json::Value& v) {
+    const std::string who = "provider \"" + name + "\"";
+    auto err = [&](const std::string& text) { return Result<ProviderCfg>::Err(who + text); };
+    if (!v.isObj()) return err(" must be an object");
+    if (name.empty() || name.find(':') != std::string::npos) return err(": the name must not be empty or contain ':'");
+    ProviderCfg pc;
+    pc.name = name;
+    if (name == "openai") pc.defaults.tokenParameter = "max_completion_tokens";
+    if (!v.has("base_url"))
+        if (const ProviderCfg* known = findProvider(cfg, name)) pc = *known;
+    if (v.has("protocol") && !v.at("protocol").asStr().empty()) pc.protocol = toLower(v.at("protocol").asStr());
+    if (pc.protocol != "openai" && pc.protocol != "anthropic" && pc.protocol != "codex")
+        return err(": protocol must be \"openai\", \"anthropic\" or \"codex\"");
+    if (v.has("base_url")) pc.baseUrl = v.at("base_url").asStr();
+    if (pc.baseUrl.empty()) return err(" needs \"base_url\"");
+    if (!validProviderUrl(pc.baseUrl))
+        return err(": base_url must be https, or http loopback (localhost/127./::1 for local daemons); "
+                   "put URL parameters in \"query\"");
+    if (v.has("key_env")) pc.keyEnv = v.at("key_env").asStr();
+    if (!pc.keyEnv.empty() && !validEnvName(pc.keyEnv)) return err(": key_env must be a shell variable name");
+    if (v.has("headers"))
+        if (auto r = parseNamedValues(v.at("headers"), who + ".headers", pc.headers); !r.ok)
+            return Result<ProviderCfg>::Err(r.error);
+    if (v.has("query"))
+        if (auto r = parseNamedValues(v.at("query"), who + ".query", pc.query); !r.ok)
+            return Result<ProviderCfg>::Err(r.error);
+    // Local daemons (LM Studio, Ollama, llama.cpp) usually run without auth;
+    // a remote endpoint needs a key, or a header that carries one.
+    auto carriesSecret = [](const NamedValues& values) {
+        return std::any_of(values.begin(), values.end(), [](const auto& h) { return h.second.find("${") != std::string::npos; });
+    };
+    if (pc.keyEnv.empty() && pc.protocol != "codex" && !isLoopbackHttp(pc.baseUrl) &&
+        !carriesSecret(pc.headers) && !carriesSecret(pc.query))
+        return err(" needs \"key_env\"");
+    if (v.has("auth_header")) {
+        pc.authHeader = v.at("auth_header").asStr();
+        if (!validHeaderName(pc.authHeader)) return err(": auth_header must be a header name");
+    }
+    if (v.has("session_key")) {
+        pc.sessionKey = v.at("session_key").asStr();
+        std::string bare = startsWith(pc.sessionKey, "header:") ? pc.sessionKey.substr(7) : pc.sessionKey;
+        if (!validHeaderName(bare))
+            return err(": session_key must be a request field, \"header:Name\" or \"none\"");
+    }
+    if (v.has("timeout")) {
+        double n = v.at("timeout").asNum(-1);
+        if (n < 1 || n > 3600 || n != std::floor(n)) return err(": timeout must be 1..3600 seconds");
+        pc.timeoutSec = (long)n;
+    }
+    if (auto r = parseOptions(v, who, pc.defaults); !r.ok) return Result<ProviderCfg>::Err(r.error);
+    return Result<ProviderCfg>::Ok(std::move(pc));
 }
 
 // Parse one config JSON object into cfg. If isProject is true, security
@@ -167,41 +367,16 @@ VoidResult parseInto(Config& cfg, const json::Value& v, bool isProject,
         } else {
             const auto& p = o.at("providers");
             if (!p.isObj()) return typeErr("providers", "an object");
-            for (const auto& kv : p.asObj()) {
-                if (!kv.second.isObj())
-                    return VoidResult::Err("provider \"" + kv.first + "\" must be an object");
-                ProviderCfg pc;
-                pc.name = kv.first;
-                pc.protocol = kv.second.at("protocol").asStr().empty()
-                                  ? "openai"
-                                  : toLower(kv.second.at("protocol").asStr());
-                if (pc.protocol != "openai" && pc.protocol != "anthropic" && pc.protocol != "codex")
-                    return VoidResult::Err("provider \"" + kv.first +
-                                           "\": protocol must be \"openai\", \"anthropic\" or \"codex\"");
-                pc.baseUrl = kv.second.at("base_url").asStr();
-                if (pc.baseUrl.empty())
-                    return VoidResult::Err("provider \"" + kv.first + "\" needs \"base_url\"");
-                if (!validProviderUrl(pc.baseUrl))
-                    return VoidResult::Err("provider \"" + kv.first +
-                                           "\": base_url must be https, or http loopback "
-                                           "(localhost/127./::1 for local daemons)");
-                pc.keyEnv = kv.second.at("key_env").asStr();
-                if (pc.keyEnv.empty() && pc.protocol != "codex") {
-                    // Local daemons (LM Studio, Ollama, llama.cpp) usually run
-                    // without auth; remote endpoints always need a key.
-                    if (!isLoopbackHttp(pc.baseUrl))
-                        return VoidResult::Err("provider \"" + kv.first +
-                                               "\" needs \"key_env\"");
-                } else if (!pc.keyEnv.empty() && !validEnvName(pc.keyEnv))
-                    return VoidResult::Err("provider \"" + kv.first +
-                                           "\": key_env must be a shell variable name");
-                bool replaced = false;
-                for (auto& e : cfg.providers)
-                    if (e.name == pc.name) {
-                        e = pc;
-                        replaced = true;
-                    }
-                if (!replaced) cfg.providers.push_back(std::move(pc));
+            for (const auto& [name, entry] : p.asObj()) {
+                auto parsed = parseProvider(cfg, name, entry);
+                if (!parsed.ok) return VoidResult::Err(parsed.error);
+                // Built-in aliases of this provider follow its new defaults.
+                for (auto& m : cfg.models)
+                    if (m.provider == name) m.options = parsed.value.defaults;
+                auto known = std::find_if(cfg.providers.begin(), cfg.providers.end(),
+                                          [&](const ProviderCfg& e) { return e.name == name; });
+                if (known != cfg.providers.end()) *known = std::move(parsed.value);
+                else cfg.providers.push_back(std::move(parsed.value));
             }
         }
     }
@@ -223,39 +398,21 @@ VoidResult parseInto(Config& cfg, const json::Value& v, bool isProject,
                 mc.context = (long)n;
                 mc.contextSet = true;
             }
-            const auto& v = kv.second;
-            if (mc.provider == "openai") mc.options.tokenParameter = "max_completion_tokens";
-            if (v.has("max_tokens")) {
-                double n = v.at("max_tokens").asNum(-1);
-                if (n < 1 || n > 1048576 || n != std::floor(n))
-                    return VoidResult::Err("model max_tokens must be an integer in 1..1048576");
-                mc.options.maxTokens = (long)n;
-            }
-            if (v.has("reasoning")) {
-                std::string mode = v.at("reasoning").asStr();
-                if (mode != "auto" && mode != "effort" && mode != "budget" &&
-                    mode != "adaptive" && mode != "none")
-                    return VoidResult::Err("model reasoning must be auto/effort/budget/adaptive/none");
-                mc.options.reasoning = mode;
-            }
-            if (v.has("token_parameter")) {
-                std::string p = v.at("token_parameter").asStr();
-                if (p != "max_tokens" && p != "max_completion_tokens")
-                    return VoidResult::Err("model token_parameter must be max_tokens/max_completion_tokens");
-                mc.options.tokenParameter = p;
-            }
-            for (auto [key, dst] : {std::pair{"stream_usage", &mc.options.streamUsage},
-                                   std::pair{"prompt_cache", &mc.options.promptCache}}) {
-                if (!v.has(key)) continue;
-                if (!v.at(key).isBool()) return typeErr(key, "a boolean");
-                *dst = v.at(key).asBool();
-            }
             if (mc.provider.empty() || mc.model.empty())
-                return VoidResult::Err("model \"" + kv.first +
-                                       "\" needs \"provider\" and \"model\"");
-            if (!findProvider(cfg, mc.provider))
-                return VoidResult::Err("model \"" + kv.first + "\": unknown provider \"" +
-                                       mc.provider + "\"");
+                return VoidResult::Err("model \"" + kv.first + "\" needs \"provider\" and \"model\"");
+            const ProviderCfg* owner = findProvider(cfg, mc.provider);
+            if (!owner)
+                return VoidResult::Err("model \"" + kv.first + "\": unknown provider \"" + mc.provider + "\"");
+            mc.options = owner->defaults;
+            json::Value entry = kv.second;
+            // Extra request fields can loosen an account's data policy and a
+            // price decides the cost shown: neither is a checkout's to set.
+            for (const char* key : {"body", "price"})
+                if (isProject && entry.has(key)) {
+                    projWarn += "ignoring project config key \"models." + kv.first + "." + key + "\" (user config only)\n";
+                    entry.asObj().erase(key);
+                }
+            if (auto r = parseOptions(entry, "model \"" + kv.first + "\"", mc.options); !r.ok) return r;
             bool replaced = false;
             for (auto& e : cfg.models)
                 if (e.alias == mc.alias) {
@@ -376,29 +533,53 @@ VoidResult parseInto(Config& cfg, const json::Value& v, bool isProject,
 
 }  // namespace
 
+std::vector<std::string> unknownConfigKeys(const json::Value& config) {
+    std::vector<std::string> out;
+    auto scan = [&](const json::Value& v, std::vector<std::string> known, const std::vector<std::string>& more,
+                    const std::string& where) {
+        if (!v.isObj()) return;
+        known.insert(known.end(), more.begin(), more.end());
+        for (const auto& [key, value] : v.asObj()) {
+            // "_note", "$schema" and "//" are how people comment JSON.
+            if (key.empty() || key[0] == '_' || key[0] == '$' || key[0] == '/' ||
+                std::find(known.begin(), known.end(), key) != known.end())
+                continue;
+            std::string meant = closestName(known, key);
+            out.push_back("unknown key \"" + where + key + "\" has no effect" +
+                          (meant.empty() ? "" : " (did you mean \"" + meant + "\"?)"));
+        }
+    };
+    scan(config, kTopKeys, {}, "");
+    scan(config.at("local_lm"), kLocalLmKeys, {}, "local_lm.");
+    for (auto [section, keys] : {std::pair{"providers", &kProviderKeys}, std::pair{"models", &kModelKeys}}) {
+        if (!config.at(section).isObj()) continue;
+        for (const auto& [name, entry] : config.at(section).asObj()) {
+            std::string where = std::string(section) + "." + name + ".";
+            scan(entry, *keys, kOptionKeys, where);
+            scan(entry.at("price"), kPriceKeys, {}, where + "price.");
+        }
+    }
+    return out;
+}
+
 Result<Config> loadConfig(const std::string& workspace) {
     Config cfg = defaultConfig();
-    std::string warn;
-    if (access(userConfigPath().c_str(), R_OK) == 0) {
-        auto t = readFileBounded(userConfigPath(), 1 << 20);
-        if (!t.ok) return Result<Config>::Err("cannot read " + userConfigPath() + ": " + t.error);
+    auto overlay = [&](const std::string& path, bool isProject) {
+        if (access(path.c_str(), R_OK) != 0) return VoidResult::Ok();
+        auto t = readFileBounded(path, 1 << 20);
+        if (!t.ok) return VoidResult::Err("cannot read " + path + ": " + t.error);
         auto v = json::parse(t.value);
-        if (!v.ok)
-            return Result<Config>::Err("invalid JSON in " + userConfigPath() + ": " + v.error);
-        std::string dummy;
-        auto r = parseInto(cfg, v.value, false, dummy);
-        if (!r.ok) return Result<Config>::Err(userConfigPath() + ": " + r.error);
-    }
-    std::string pp = projectConfigPath(workspace);
-    if (access(pp.c_str(), R_OK) == 0) {
-        auto t = readFileBounded(pp, 1 << 20);
-        if (!t.ok) return Result<Config>::Err("cannot read " + pp + ": " + t.error);
-        auto v = json::parse(t.value);
-        if (!v.ok) return Result<Config>::Err("invalid JSON in " + pp + ": " + v.error);
-        auto r = parseInto(cfg, v.value, true, warn);
-        if (!r.ok) return Result<Config>::Err(pp + ": " + r.error);
-        if (!warn.empty()) fprintf(stderr, "pocket: %s", warn.c_str());
-    }
+        if (!v.ok) return VoidResult::Err("invalid JSON in " + path + ": " + v.error);
+        std::string warn;
+        auto r = parseInto(cfg, v.value, isProject, warn);
+        if (!r.ok) return VoidResult::Err(path + ": " + r.error);
+        for (const auto& note : unknownConfigKeys(v.value)) warn += note + "\n";
+        for (const auto& line : splitLines(warn))
+            if (!line.empty()) fprintf(stderr, "pocket: %s: %s\n", path.c_str(), line.c_str());
+        return VoidResult::Ok();
+    };
+    if (auto r = overlay(userConfigPath(), false); !r.ok) return Result<Config>::Err(r.error);
+    if (auto r = overlay(projectConfigPath(workspace), true); !r.ok) return Result<Config>::Err(r.error);
     // roles.json (written by /models) wins over config roles.
     if (auto t = readFileBounded(userRolesPath(), 65536); t.ok) {
         auto v = json::parse(t.value);
@@ -433,15 +614,39 @@ VoidResult saveRole(const std::string& role, const std::string& spec) {
 
 VoidResult stageChildConfig(const Config& cfg, const std::string& childHome) {
     json::Object providers, models, roles;
-    for (const auto& p : cfg.providers)
-        providers[p.name] = json::Object{{"protocol", p.protocol}, {"base_url", p.baseUrl}, {"key_env", p.keyEnv}};
+    auto options = [](json::Object& o, const ModelOptions& m) {
+        o["max_tokens"] = m.maxTokens;
+        o["reasoning"] = m.reasoning;
+        o["token_parameter"] = m.tokenParameter;
+        o["stream_usage"] = m.streamUsage;
+        o["prompt_cache"] = m.explicitCache ? json::Value("explicit") : json::Value(m.promptCache);
+        if (!m.cacheTtl.empty()) o["cache_ttl"] = m.cacheTtl;
+        if (m.body.isObj()) o["body"] = m.body;
+        json::Object price;
+        for (auto [key, usd] : {std::pair{"input", m.inPrice}, std::pair{"output", m.outPrice},
+                                std::pair{"cache_read", m.cacheReadPrice}, std::pair{"cache_write", m.cacheWritePrice}})
+            if (usd >= 0) price[key] = usd;
+        if (!price.empty()) o["price"] = price;
+    };
+    auto named = [](const NamedValues& values) {
+        json::Object o;
+        for (const auto& [name, value] : values) o[name] = value;  // ${ENV_VAR} references, never their values
+        return o;
+    };
+    for (const auto& p : cfg.providers) {
+        json::Object o{{"protocol", p.protocol}, {"base_url", p.baseUrl}, {"key_env", p.keyEnv}, {"timeout", p.timeoutSec}};
+        if (!p.headers.empty()) o["headers"] = named(p.headers);
+        if (!p.query.empty()) o["query"] = named(p.query);
+        if (!p.authHeader.empty()) o["auth_header"] = p.authHeader;
+        if (!p.sessionKey.empty()) o["session_key"] = p.sessionKey;
+        options(o, p.defaults);
+        providers[p.name] = std::move(o);
+    }
     for (const auto& m : cfg.models) {
-        json::Object model{{"provider", m.provider}, {"model", m.model}, {"routing", m.routing},
-                           {"max_tokens", m.options.maxTokens}, {"reasoning", m.options.reasoning},
-                           {"token_parameter", m.options.tokenParameter}, {"stream_usage", m.options.streamUsage},
-                           {"prompt_cache", m.options.promptCache}};
+        json::Object model{{"provider", m.provider}, {"model", m.model}, {"routing", m.routing}};
+        options(model, m.options);
         if (m.contextSet) model["context"] = m.context;
-        models[m.alias] = model;
+        models[m.alias] = std::move(model);
     }
     auto canonical = [&](std::string spec) {
         std::replace(spec.begin(), spec.end(), ',', '\n');
@@ -450,8 +655,7 @@ VoidResult stageChildConfig(const Config& cfg, const std::string& childHome) {
             if (trim(one).empty()) continue;
             auto m = resolveModel(cfg, trim(one));
             if (!m.ok) { resolved.push_back(trim(one)); continue; }
-            resolved.push_back(m.value.provider.name + ":" + m.value.model +
-                               (m.value.routing.empty() ? "" : "@" + m.value.routing));
+            resolved.push_back(specOf(m.value.provider, m.value.model, m.value.routing));
         }
         return join(resolved, ",");
     };
@@ -495,6 +699,23 @@ VoidResult stageChildConfig(const Config& cfg, const std::string& childHome) {
     return writeSettings("roles.json", roles);
 }
 
+Result<std::string> expandEnvRefs(const std::string& value) {
+    std::string out;
+    size_t from = 0;
+    for (size_t at = value.find("${"); at != std::string::npos; at = value.find("${", from)) {
+        size_t end = value.find('}', at);
+        if (end == std::string::npos) break;
+        std::string name = value.substr(at + 2, end - at - 2);
+        const char* v = getenv(name.c_str());
+        if (!v || !*v) return Result<std::string>::Err("export " + name + " in your shell or " + userEnvPath());
+        out.append(value, from, at - from);
+        out += trim(v);
+        from = end + 1;
+    }
+    out.append(value, from, std::string::npos);
+    return Result<std::string>::Ok(std::move(out));
+}
+
 int loadEnvFile(const std::string& path) {
     struct stat st;
     if (stat(path.c_str(), &st) != 0) return 0;
@@ -534,18 +755,16 @@ Result<ResolvedModel> resolveModel(const Config& cfg, const std::string& spec) {
             return Result<ResolvedModel>::Err("unknown provider \"" + pname +
                                               "\" (see config.json providers)");
         rm.provider = *p;
-        size_t at = rest.find('@');
-        if (at != std::string::npos) {
-            rm.model = rest.substr(0, at);
-            rm.routing = rest.substr(at + 1);
-        } else {
-            rm.model = rest;
-        }
+        // '@' is an upstream pin on OpenRouter only. Elsewhere it is part of
+        // the model id: Cloudflare "@cf/meta/...", Vertex "model@20250929".
+        size_t at = isOpenRouter(*p) ? rest.rfind('@') : std::string::npos;
+        rm.model = rest.substr(0, at);
+        if (at != std::string::npos) rm.routing = rest.substr(at + 1);
         if (rm.model.empty()) return Result<ResolvedModel>::Err("empty model id in \"" + s + "\"");
         rm.spec = s;
         rm.context = 200000;  // last resort; dynamic /models lookup refines this
         if (isLoopbackHttp(p->baseUrl)) rm.context = 32768;  // conservative local fallback
-        if (pname == "openai") rm.options.tokenParameter = "max_completion_tokens";
+        rm.options = p->defaults;
         // Inherit context size from a matching alias with explicit context.
         for (const auto& m : cfg.models)
             if (m.provider == pname && m.model == rm.model) {
@@ -566,7 +785,7 @@ Result<ResolvedModel> resolveModel(const Config& cfg, const std::string& spec) {
             rm.context = m.context;
             if (!m.contextSet && isLoopbackHttp(p->baseUrl)) rm.context = 32768;
             rm.options = m.options;
-            rm.spec = m.provider + ":" + m.model + (m.routing.empty() ? "" : "@" + m.routing);
+            rm.spec = specOf(*p, m.model, m.routing);
             return Result<ResolvedModel>::Ok(std::move(rm));
         }
     return Result<ResolvedModel>::Err("unknown model \"" + s +

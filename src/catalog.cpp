@@ -35,6 +35,8 @@ json::Value toJson(const CatalogModel& m) {
     if (m.vision) o["vision"] = true;
     if (m.inPrice >= 0) o["in"] = m.inPrice;
     if (m.outPrice >= 0) o["out"] = m.outPrice;
+    if (m.cacheReadPrice >= 0) o["cr"] = m.cacheReadPrice;
+    if (m.cacheWritePrice >= 0) o["cw"] = m.cacheWritePrice;
     return o;
 }
 
@@ -48,6 +50,8 @@ CatalogModel fromJson(const std::string& provider, const json::Value& v) {
     m.vision = v.at("vision").asBool();
     m.inPrice = v.at("in").asNum(-1);
     m.outPrice = v.at("out").asNum(-1);
+    m.cacheReadPrice = v.at("cr").asNum(-1);
+    m.cacheWritePrice = v.at("cw").asNum(-1);
     return m;
 }
 
@@ -122,6 +126,8 @@ std::vector<CatalogModel> parseCatalog(const std::string& provider, const std::s
             bool perToken = pr.at("prompt").isStr();  // OpenRouter-style: USD per token
             m.inPrice = price(perToken ? pr.at("prompt") : pr.at("input"), perToken);
             m.outPrice = price(perToken ? pr.at("completion") : pr.at("output"), perToken);
+            m.cacheReadPrice = price(pr.at("input_cache_read"), perToken);
+            m.cacheWritePrice = price(pr.at("input_cache_write"), perToken);
         }
         out.push_back(std::move(m));
     }
@@ -208,7 +214,9 @@ void catalogRefreshIfStale(const Config&) {
         if (fork() == 0) {
             int devnull = open("/dev/null", O_RDWR);
             if (devnull >= 0) dup2(devnull, 0), dup2(devnull, 1), dup2(devnull, 2);
-            execl("/proc/self/exe", "pocket", "--refresh-catalog", (char*)nullptr);
+            // Whoever runs as root already said so once; the child must be told too.
+            const char* root = geteuid() == 0 ? "--allow-root" : nullptr;
+            execl("/proc/self/exe", "pocket", "--refresh-catalog", root, (char*)nullptr);
         }
         _exit(0);
     }
@@ -236,7 +244,13 @@ void catalogApplyFrom(const Config& cfg, const std::vector<CatalogModel>& all, R
     bool pinned = hasExplicitContext(cfg, m.provider.name, m.model);
     if (c && c->reasoning == 0 && m.options.reasoning == "auto") m.options.reasoning = "none";
     if (c && c->reasoning == 1) m.options.thinkOff = c->floor.empty() ? "disable" : c->floor;
-    if (c) m.inPrice = c->inPrice, m.outPrice = c->outPrice;
+    if (c) {
+        auto fill = [](double& mine, double published) { if (mine < 0) mine = published; };
+        fill(m.options.inPrice, c->inPrice);
+        fill(m.options.outPrice, c->outPrice);
+        fill(m.options.cacheReadPrice, c->cacheReadPrice);
+        fill(m.options.cacheWritePrice, c->cacheWritePrice);
+    }
     if (pinned) return;
     if (c && c->context > 0) { m.context = c->context; return; }
     // The catalog did not know this model, so ask the provider directly. That

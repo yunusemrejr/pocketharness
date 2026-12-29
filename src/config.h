@@ -27,13 +27,6 @@ std::string bundledSkillDir();  // ~/.local/share/pocketharness/skills (make ins
 std::string userRolesPath();    // ~/.config/pocketharness/roles.json (/models writes it)
 std::string userEnvPath();      // ~/.config/pocketharness/env (KEY=value, 0600)
 
-struct ProviderCfg {
-    std::string name;
-    std::string protocol = "openai";  // "openai" | "anthropic" | "codex"
-    std::string baseUrl;
-    std::string keyEnv;  // env var holding the API key (never the key itself)
-};
-
 // Protocol differences stay data, not vendor classes. Overrides are explicit.
 struct ModelOptions {
     long maxTokens = 8192;
@@ -41,10 +34,39 @@ struct ModelOptions {
     std::string tokenParameter = "max_tokens";
     bool streamUsage = true;
     bool promptCache = true;
+    // Always send cache_control blocks. Without this they go only to endpoints
+    // known to need them; set it for a gateway pocket cannot recognize.
+    bool explicitCache = false;
+    std::string cacheTtl{};  // "" = provider default (5 minutes for Claude), "1h"
     // Catalog-derived (OpenRouter): how to honor thinking=off. "" sends
     // nothing, "disable" turns reasoning off, else a mandatory reasoner's
     // lowest effort (such models otherwise default to high/max effort).
-    std::string thinkOff;
+    std::string thinkOff{};
+    std::string efforts{};  // learned: the only reasoning levels accepted, "low,medium,high"
+    json::Value body{};  // extra request fields, merged last; null removes one
+    // USD per 1M tokens, -1 unknown. Config wins over the catalog.
+    double inPrice = -1, outPrice = -1, cacheReadPrice = -1, cacheWritePrice = -1;
+};
+
+using NamedValues = std::vector<std::pair<std::string, std::string>>;
+
+struct ProviderCfg {
+    std::string name;
+    std::string protocol = "openai";  // "openai" | "anthropic" | "codex"
+    std::string baseUrl;
+    std::string keyEnv;  // env var holding the API key (never the key itself)
+    // Extra request headers and URL query parameters. A header set to "" drops
+    // the one pocket would send. Values may name secrets as ${ENV_VAR}: those
+    // are expanded per request and, like keys, only ever reach curl's private
+    // config file.
+    NamedValues headers{}, query{};
+    std::string authHeader{};  // "" = protocol default; "Authorization" sends "Bearer <key>"
+    // How this endpoint pins a conversation to the machine holding its warm
+    // cache: a body field ("prompt_cache_key"), "header:Name", or "none".
+    // "" = what is documented for the host (see sessionKeyOf).
+    std::string sessionKey{};
+    long timeoutSec = 600;    // longest single model request
+    ModelOptions defaults{};  // starting point for every model of this provider
 };
 
 struct ModelCfg {
@@ -101,7 +123,6 @@ struct ResolvedModel {
     long context = 200000;
     std::string spec;     // canonical spec string for display/state
     ModelOptions options{};
-    double inPrice = -1, outPrice = -1;  // USD per 1M tokens (catalog), -1 unknown
 };
 
 bool validThinking(const std::string& level);
@@ -109,14 +130,30 @@ bool validThinking(const std::string& level);
 // Load user config (missing file => built-in defaults) then overlay the
 // project config's NON-security keys. Precise errors on invalid JSON.
 Result<Config> loadConfig(const std::string& workspace);
+// Keys in a config document that nothing reads, each with the closest known
+// spelling. A typo must not silently leave a default in force.
+std::vector<std::string> unknownConfigKeys(const json::Value& config);
 
 // Resolve "alias" | "provider:model" | "provider:model@routing" | "" (default).
+// "@routing" names an upstream on OpenRouter only; elsewhere '@' belongs to the
+// model id (Cloudflare "@cf/...", Vertex "model@date").
 Result<ResolvedModel> resolveModel(const Config& cfg, const std::string& spec);
 
 // True when an alias pins an explicit context for this provider+model id
 // (explicit config wins over dynamic /models lookup).
 bool hasExplicitContext(const Config& cfg, const std::string& provider,
                         const std::string& model);
+
+// Effective session pin for a provider ("" = none): explicit config, else what
+// the host documents, whatever the provider entry is called.
+std::string sessionKeyOf(const ProviderCfg& p);
+bool isOpenRouter(const ProviderCfg& p);
+bool isOpenAi(const ProviderCfg& p);  // OpenAI's own API, not merely its protocol
+// True when url's host is `domain` or below it.
+bool urlHostIs(const std::string& url, std::string_view domain);
+// Replace ${NAME} with environment values. Err names the missing variable; a
+// value never appears in an error.
+Result<std::string> expandEnvRefs(const std::string& value);
 
 // True for plain-http loopback URLs (local daemons: LM Studio, Ollama,
 // llama.cpp). Loopback providers need no API key: nothing secret crosses
