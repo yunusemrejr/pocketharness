@@ -427,12 +427,12 @@ TEST(cli_Mcp_Lists_Configured_Servers_Without_A_Session) {
     SpawnOpts opts;
     opts.exe = "./pocket";
     opts.timeoutMs = 15000;
-    auto run = [&](std::vector<std::string> args) {
-        opts.argv = {"./pocket", "--allow-root", home + "/workspace"};
-        opts.argv.insert(opts.argv.end(), args.begin(), args.end());
+    auto list = [&](const std::string& server) {
+        opts.argv = {"./pocket", "--allow-root", home + "/workspace", "--mcp"};
+        if (!server.empty()) opts.argv.push_back(server);
         return spawn(opts);
     };
-    auto none = run({"--mcp"});
+    auto none = list("");
     CHECK(none.exitCode == 0 && none.out.find("no MCP servers configured") != std::string::npos);
 
     CHECK(atomicWriteFile(home + "/server.sh", R"sh(
@@ -446,15 +446,15 @@ done
 )sh", 0644).ok);
     CHECK(atomicWriteFile(userConfigPath(), "{\"mcpServers\":{\"good\":{\"command\":\"bash\",\"args\":[\"" + home +
                           "/server.sh\"]},\"gone\":{\"command\":\"no-such-program-here\"}}}", 0600).ok);
-    auto one = run({"--mcp", "good"});
+    auto one = list("good");
     CHECK_EQ(one.exitCode, 0);
     CHECK(one.out.find("good: 1 tool.") != std::string::npos && one.out.find("- ping(): Says ") != std::string::npos);
     CHECK(one.out.find('\x1b') == std::string::npos);  // a server cannot drive the terminal
-    auto all = run({"--mcp"});
+    auto all = list("");
     CHECK_EQ(all.exitCode, 1);
     CHECK(all.out.find("- ping()") != std::string::npos);
     CHECK(all.err.find("command not found: no-such-program-here") != std::string::npos);
-    auto typo = run({"--mcp", "goood"});
+    auto typo = list("goood");
     CHECK(typo.exitCode == 1 && typo.err.find("did you mean \"good\"?") != std::string::npos);
     CHECK(!std::filesystem::exists(sessionDir()));
     rmRf(home);
