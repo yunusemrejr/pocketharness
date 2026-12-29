@@ -357,6 +357,7 @@ SpawnResult spawn(const SpawnOpts& opts) {
     sigpending(&pending);
 
     size_t inOff = 0;
+    size_t seen[2] = {0, 0};  // stdout/stderr bytes accepted so far
     bool inOpen = true;
     int64_t start = nowMs();
     int64_t terminateAt = -1;
@@ -464,9 +465,10 @@ SpawnResult spawn(const SpawnOpts& opts) {
             for (int reads = 0; fd >= 0 && reads < 4; ++reads) {
                 ssize_t n = read(fd, buf, sizeof(buf));
                 if (n > 0) {
-                    size_t take = std::min((size_t)n, opts.outLimit - dst.size());
+                    size_t take = std::min((size_t)n, opts.outLimit - seen[isErr]);
+                    seen[isErr] += take;
                     if (opts.onChunk && take) opts.onChunk(std::string_view(buf, take), isErr);
-                    dst.append(buf, take);
+                    dst.append(buf, std::min(take, opts.keepLimit - std::min(opts.keepLimit, dst.size())));
                     if (take < (size_t)n) {
                         r.truncated = true;
                         if (opts.stopOnLimit) terminate();
@@ -481,6 +483,10 @@ SpawnResult spawn(const SpawnOpts& opts) {
         };
         if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) drain(pout[0], r.out, false);
         if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) drain(perr[0], r.err, true);
+        if (opts.enough && *opts.enough && terminateAt < 0 && !reaped) {
+            r.stopped = true;
+            terminate();
+        }
         if (!reaped) {
             pid_t w = waitpid(pid, &status, WNOHANG);
             if (w == pid) {
@@ -517,6 +523,7 @@ SpawnResult spawn(const SpawnOpts& opts) {
             r.error = r.timedOut ? "timed out" : "cancelled";
         }
     }
+    if (r.stopped) r.ok = !r.timedOut && !r.cancelled;
     if (r.exitCode == 127 && r.out.empty() && r.err.empty() && !r.timedOut && !r.cancelled) {
         r.error = "failed to execute: " + opts.exe;
         r.ok = false;

@@ -48,6 +48,8 @@ bool startsWith(std::string_view s, std::string_view prefix);
 bool endsWith(std::string_view s, std::string_view suffix);
 std::vector<std::string> splitLines(const std::string& s);
 std::string join(const std::vector<std::string>& parts, const std::string& sep);
+// The known name a misspelled one most likely means ("" = nothing is close).
+std::string closestName(const std::vector<std::string>& known, const std::string& name);
 std::string toLower(std::string_view s);
 
 // Rough token estimate for context accounting (~4 chars per token).
@@ -65,6 +67,10 @@ Result<std::string> readFileBounded(const std::string& path, size_t maxBytes);
 
 // Write data atomically: tmp file in same directory + rename + fsync.
 VoidResult atomicWriteFile(const std::string& path, const std::string& data, mode_t mode = 0644);
+
+// Create `path` (which must not exist) and write it. No fsync, no rename: for
+// scratch files another process reads once and that mean nothing after a crash.
+VoidResult writeNewFile(const std::string& path, std::string_view data, mode_t mode = 0600);
 
 // atomicWriteFile that first creates the missing parent directories: for generated
 // media where a nonexistent output folder is never the intent (screenshots stay strict).

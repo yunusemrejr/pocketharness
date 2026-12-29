@@ -48,3 +48,12 @@ TEST(common_EnsureDir_Separates_Every_Relative_Component) {
     rmRf(ws);
     return "";
 }
+
+TEST(common_Closest_Name_Finds_Typos_Not_Strangers) {
+    const std::vector<std::string> known = {"default_model", "thinking", "providers", "port", "max_tokens"};
+    CHECK_EQ(closestName(known, "default_modle"), std::string("default_model"));
+    CHECK_EQ(closestName(known, "max_token"), std::string("max_tokens"));
+    CHECK_EQ(closestName(known, "prot"), std::string("port"));
+    CHECK(closestName(known, "temperature").empty() && closestName({}, "x").empty());
+    return "";
+}

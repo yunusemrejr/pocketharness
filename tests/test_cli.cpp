@@ -395,7 +395,7 @@ TEST(cli_Workflow_Inspection_Is_Offline_And_Does_Not_Create_A_Session) {
     }
     SpawnOpts opts;
     opts.exe = "./pocket";
-    opts.argv = {"./pocket", home + "/workspace", "--workflow", "Deploy PHP 8 website to Namecheap through Git and SSH"};
+    opts.argv = {"./pocket", "--allow-root", home + "/workspace", "--workflow", "Deploy PHP 8 website to Namecheap through Git and SSH"};
     opts.timeoutMs = 2000;
     auto result = spawn(opts);
     CHECK(result.ok && result.exitCode == 0);
@@ -409,10 +409,10 @@ TEST(cli_Workflow_Inspection_Is_Offline_And_Does_Not_Create_A_Session) {
     }
     CHECK(hosting && php);
     CHECK(!std::filesystem::exists(sessionDir()));
-    opts.argv = {"./pocket", "--workflow", ""};
+    opts.argv = {"./pocket", "--allow-root", "--workflow", ""};
     auto empty = spawn(opts);
     CHECK(empty.ok && empty.exitCode == 2);
-    opts.argv = {"./pocket", "--workflow", "Inspect Go service", "-p", "run"};
+    opts.argv = {"./pocket", "--allow-root", "--workflow", "Inspect Go service", "-p", "run"};
     auto conflict = spawn(opts);
     CHECK(conflict.ok && conflict.exitCode == 2);
     rmRf(home);

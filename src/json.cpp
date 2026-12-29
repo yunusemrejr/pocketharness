@@ -55,7 +55,7 @@ Object& Value::asObj() { return std::get<Object>(data); }
 
 const Value& Value::at(std::string_view key) const {
     if (!isObj()) return kNull;
-    auto it = std::get<Object>(data).find(std::string(key));
+    auto it = std::get<Object>(data).find(key);
     if (it == std::get<Object>(data).end()) return kNull;
     return it->second;
 }
@@ -69,7 +69,7 @@ const Value& Value::at(size_t idx) const {
 
 bool Value::has(std::string_view key) const {
     if (!isObj()) return false;
-    return std::get<Object>(data).count(std::string(key)) > 0;
+    return std::get<Object>(data).find(key) != std::get<Object>(data).end();
 }
 
 size_t Value::size() const {
@@ -87,6 +87,7 @@ struct Parser {
     size_t pos = 0;
     std::string error;
     int depth = 0;
+    bool replaceSurrogates = false;  // parseWire: unpaired surrogate -> U+FFFD
 
     bool eof() const { return pos >= s.size(); }
     char peek() const { return eof() ? '\0' : s[pos]; }
@@ -134,86 +135,90 @@ struct Parser {
         }
     }
 
+    bool hex4(unsigned& cp) {
+        if (pos + 4 > s.size()) {
+            error = "bad \\u escape at offset " + std::to_string(pos);
+            return false;
+        }
+        cp = 0;
+        for (int k = 0; k < 4; ++k) {
+            char h = s[pos++];
+            cp <<= 4;
+            if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+            else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+            else {
+                error = "bad \\u escape at offset " + std::to_string(pos);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The four hex digits of an escape, plus the second half of a surrogate pair.
+    bool unicodeEscape(std::string& out) {
+        unsigned cp = 0;
+        if (!hex4(cp)) return false;
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+            size_t after = pos;
+            unsigned lo = 0;
+            if (pos + 2 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
+                pos += 2;
+                if (!hex4(lo)) return false;
+            }
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            } else {
+                pos = after;  // whatever follows is decoded on its own
+                if (!replaceSurrogates) {
+                    error = "lone high surrogate at offset " + std::to_string(pos);
+                    return false;
+                }
+                cp = 0xFFFD;
+            }
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            if (!replaceSurrogates) {
+                error = "lone low surrogate at offset " + std::to_string(pos);
+                return false;
+            }
+            cp = 0xFFFD;
+        }
+        appendUtf8(out, cp);
+        return true;
+    }
+
     bool parseString(std::string& out) {
         if (!expect('"', "'\"'")) return false;
         out.clear();
         while (!eof()) {
+            // Copy whole runs: file contents and base64 images dominate here.
+            size_t run = pos;
+            while (pos < s.size() && s[pos] != '"' && s[pos] != '\\' && (unsigned char)s[pos] >= 0x20) ++pos;
+            out.append(s, run, pos - run);
+            if (eof()) break;
             char c = s[pos++];
             if (c == '"') return true;
-            if (c == '\\') {
-                if (eof()) break;
-                char e = s[pos++];
-                switch (e) {
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/': out.push_back('/'); break;
-                    case 'b': out.push_back('\b'); break;
-                    case 'f': out.push_back('\f'); break;
-                    case 'n': out.push_back('\n'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case 't': out.push_back('\t'); break;
-                    case 'u': {
-                        if (pos + 4 > s.size()) {
-                            error = "bad \\u escape at offset " + std::to_string(pos);
-                            return false;
-                        }
-                        unsigned cp = 0;
-                        for (int k = 0; k < 4; ++k) {
-                            char h = s[pos++];
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
-                            else {
-                                error = "bad \\u escape at offset " + std::to_string(pos);
-                                return false;
-                            }
-                        }
-                        // Surrogate pairs.
-                        if (cp >= 0xD800 && cp <= 0xDBFF) {
-                            if (pos + 6 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
-                                pos += 2;
-                                unsigned lo = 0;
-                                for (int k = 0; k < 4; ++k) {
-                                    char h = s[pos++];
-                                    lo <<= 4;
-                                    if (h >= '0' && h <= '9') lo |= (unsigned)(h - '0');
-                                    else if (h >= 'a' && h <= 'f') lo |= (unsigned)(h - 'a' + 10);
-                                    else if (h >= 'A' && h <= 'F') lo |= (unsigned)(h - 'A' + 10);
-                                    else {
-                                        error = "bad low surrogate at offset " +
-                                                std::to_string(pos);
-                                        return false;
-                                    }
-                                }
-                                if (lo >= 0xDC00 && lo <= 0xDFFF)
-                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                                else {
-                                    error = "bad low surrogate at offset " + std::to_string(pos);
-                                    return false;
-                                }
-                            } else {
-                                error = "lone high surrogate at offset " + std::to_string(pos);
-                                return false;
-                            }
-                        }
-                        if (cp >= 0xDC00 && cp <= 0xDFFF) {
-                            error = "lone low surrogate at offset " + std::to_string(pos);
-                            return false;
-                        }
-                        appendUtf8(out, cp);
-                        break;
-                    }
-                    default:
-                        error = std::string("bad escape \\") + e + " at offset " +
-                                std::to_string(pos);
-                        return false;
-                }
-            } else if ((unsigned char)c < 0x20) {
+            if (c != '\\') {
                 error = "unescaped control char at offset " + std::to_string(pos);
                 return false;
-            } else {
-                out.push_back(c);
+            }
+            if (eof()) break;
+            char e = s[pos++];
+            switch (e) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u':
+                    if (!unicodeEscape(out)) return false;
+                    break;
+                default:
+                    error = std::string("bad escape \\") + e + " at offset " + std::to_string(pos);
+                    return false;
             }
         }
         error = "unterminated string";
@@ -366,15 +371,28 @@ struct Parser {
     }
 };
 
-Result<Value> parse(std::string_view text) {
+static Result<Value> parseWith(std::string_view text, bool replaceSurrogates) {
     Parser p;
     p.s = text;
+    p.replaceSurrogates = replaceSurrogates;
     Value v;
     if (!p.parseValue(v)) return Result<Value>::Err(p.error);
     p.skipWs();
     if (!p.eof())
         return Result<Value>::Err("trailing characters at offset " + std::to_string(p.pos));
     return Result<Value>::Ok(std::move(v));
+}
+
+Result<Value> parse(std::string_view text) { return parseWith(text, false); }
+Result<Value> parseWire(std::string_view text) { return parseWith(text, true); }
+
+void mergePatch(Value& target, const Value& patch) {
+    if (!patch.isObj()) { target = patch; return; }
+    if (!target.isObj()) target = Object{};
+    for (const auto& [key, value] : patch.asObj()) {
+        if (value.isNull()) target.asObj().erase(key);
+        else mergePatch(target.asObj()[key], value);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -395,35 +413,37 @@ static size_t utf8ScalarBytes(std::string_view s, size_t pos) {
 
 void writeEscaped(std::string& out, std::string_view s) {
     out.push_back('"');
+    size_t run = 0;  // start of the pending bytes that need no change
+    auto flush = [&](size_t end) { out.append(s, run, end - run); };
     for (size_t i = 0; i < s.size();) {
         unsigned char c = s[i];
+        if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') { ++i; continue; }
         if (c >= 0x80) {
             // Tool output and old session logs may contain arbitrary bytes.
             // Preserve valid UTF-8; replace each invalid byte, never guess a code page.
-            size_t n = utf8ScalarBytes(s, i);
-            if (n) { out.append(s.substr(i, n)); i += n; }
-            else { out += "\\ufffd"; ++i; }
-            continue;
-        }
-        ++i;
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
+            if (size_t n = utf8ScalarBytes(s, i)) { i += n; continue; }
+            flush(i);
+            out += "\\ufffd";
+        } else {
+            flush(i);
+            switch (c) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default: {
                     char buf[8];
                     snprintf(buf, sizeof(buf), "\\u%04x", c);
                     out += buf;
-                } else {
-                    out.push_back((char)c);
                 }
+            }
         }
+        run = ++i;
     }
+    flush(s.size());
     out.push_back('"');
 }
 

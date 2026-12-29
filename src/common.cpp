@@ -49,6 +49,26 @@ std::vector<std::string> splitLines(const std::string& s) {
     return out;
 }
 
+std::string closestName(const std::vector<std::string>& known, const std::string& name) {
+    std::string best;
+    size_t limit = std::max<size_t>(2, name.size() / 3) + 1;
+    for (const auto& k : known) {  // edit distance, one row at a time
+        std::vector<size_t> row(k.size() + 1);
+        for (size_t j = 0; j < row.size(); ++j) row[j] = j;
+        for (size_t i = 0; i < name.size(); ++i) {
+            size_t diagonal = row[0];
+            row[0] = i + 1;
+            for (size_t j = 0; j < k.size(); ++j) {
+                size_t cost = std::min({row[j] + 1, row[j + 1] + 1, diagonal + (name[i] != k[j])});
+                diagonal = row[j + 1];
+                row[j + 1] = cost;
+            }
+        }
+        if (row.back() < limit) limit = row.back(), best = k;
+    }
+    return best;
+}
+
 std::string join(const std::vector<std::string>& parts, const std::string& sep) {
     std::string out;
     for (size_t i = 0; i < parts.size(); ++i) {
@@ -147,27 +167,35 @@ Result<std::string> readFileBounded(const std::string& path, size_t maxBytes) {
     return Result<std::string>::Ok(std::move(out));
 }
 
-VoidResult atomicWriteFile(const std::string& path, const std::string& data, mode_t mode) {
-    std::string tmp = path + ".tmp." + randHex(4);
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
-    if (fd < 0) return VoidResult::Err("cannot write temp file for " + path + ": " + strerror(errno));
-    size_t off = 0;
-    while (off < data.size()) {
+namespace {
+// Write everything to a file created here, or remove it again.
+VoidResult createAndFill(const std::string& path, std::string_view data, mode_t mode, bool durable) {
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+    if (fd < 0) return VoidResult::Err(std::string("cannot create file: ") + strerror(errno));
+    const char* failed = nullptr;
+    for (size_t off = 0; off < data.size() && !failed;) {
         ssize_t n = write(fd, data.data() + off, data.size() - off);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            close(fd);
-            unlink(tmp.c_str());
-            return VoidResult::Err("write failed for " + path);
-        }
-        off += (size_t)n;
+        if (n <= 0) failed = "write failed";
+        else off += (size_t)n;
     }
-    if (fsync(fd) != 0) {
-        close(fd);
-        unlink(tmp.c_str());
-        return VoidResult::Err("fsync failed for " + path);
-    }
+    if (!failed && durable && fsync(fd) != 0) failed = "fsync failed";
     close(fd);
+    if (!failed) return VoidResult::Ok();
+    unlink(path.c_str());
+    return VoidResult::Err(failed);
+}
+}  // namespace
+
+VoidResult writeNewFile(const std::string& path, std::string_view data, mode_t mode) {
+    auto r = createAndFill(path, data, mode, false);
+    return r.ok ? r : VoidResult::Err(r.error + " for " + path);
+}
+
+VoidResult atomicWriteFile(const std::string& path, const std::string& data, mode_t mode) {
+    std::string tmp = path + ".tmp." + randHex(4);
+    auto r = createAndFill(tmp, data, mode, true);
+    if (!r.ok) return VoidResult::Err(r.error + " for " + path);
     if (rename(tmp.c_str(), path.c_str()) != 0) {
         unlink(tmp.c_str());
         return VoidResult::Err("rename failed for " + path);

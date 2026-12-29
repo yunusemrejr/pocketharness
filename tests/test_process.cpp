@@ -325,3 +325,36 @@ TEST(process_Disk_Guard_Allows_Small_Writes) {
     rmRf(dir);
     return "";
 }
+
+TEST(process_Keeps_Only_The_Start_Of_A_Long_Stream) {
+    SpawnOpts o;
+    o.exe = "/bin/sh";
+    o.argv = {"sh", "-c", "head -c 300000 /dev/zero | tr '\\0' x; echo end"};
+    o.keepLimit = 1000;
+    o.outLimit = 1 << 20;
+    size_t seen = 0;
+    std::string tail;
+    o.onChunk = [&](std::string_view chunk, bool) { seen += chunk.size(); tail = std::string(chunk.substr(chunk.size() > 4 ? chunk.size() - 4 : 0)); };
+    SpawnResult r = spawn(o);
+    CHECK(r.ok && r.exitCode == 0 && !r.truncated);
+    CHECK_EQ(seen, (size_t)300004);   // the observer sees all of it
+    CHECK_EQ(r.out.size(), (size_t)1000);
+    CHECK_EQ(tail, std::string("end\n"));
+    o.outLimit = 100000;              // the hard limit counts what arrived, not what was kept
+    CHECK(spawn(o).truncated);
+    return "";
+}
+
+TEST(process_Stops_Once_The_Observer_Has_Enough) {
+    SpawnOpts o;
+    o.exe = "/bin/sh";
+    o.argv = {"sh", "-c", "echo answer; sleep 30; echo never"};
+    bool enough = false;
+    o.enough = &enough;
+    o.onChunk = [&](std::string_view chunk, bool) { enough = chunk.find("answer") != std::string_view::npos; };
+    int64_t t0 = nowMs();
+    SpawnResult r = spawn(o);
+    CHECK(r.stopped && !r.timedOut && !r.cancelled && nowMs() - t0 < 5000);
+    CHECK_EQ(r.out, std::string("answer\n"));
+    return "";
+}

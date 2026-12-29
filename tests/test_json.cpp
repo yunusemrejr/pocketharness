@@ -39,6 +39,44 @@ TEST(json_Escapes_And_Unicode) {
     return "";
 }
 
+TEST(json_Wire_Parsing_Repairs_Unpaired_Surrogates) {
+    const std::string fffd = "\xef\xbf\xbd";
+    // A model that splits an emoji across tokens leaves half a pair behind.
+    CHECK_EQ(parseWire(R"("a\ud83d")").value.asStr(), "a" + fffd);
+    CHECK_EQ(parseWire(R"("\udddd z")").value.asStr(), fffd + " z");
+    // Whatever follows the broken half still decodes on its own.
+    CHECK_EQ(parseWire(R"("\ud83d\u0041")").value.asStr(), fffd + "A");
+    CHECK_EQ(parseWire(R"("\ud83d\ud83d\ude00")").value.asStr(), fffd + "\xf0\x9f\x98\x80");
+    CHECK_EQ(parseWire(R"("\ud83d\n")").value.asStr(), fffd + "\n");
+    CHECK_EQ(parseWire(R"("\ud83d\ude00")").value.asStr(), std::string("\xf0\x9f\x98\x80"));
+    // Only surrogates are lenient; the grammar is the same, and parse() stays strict.
+    for (const char* bad : {R"("\ud83d\u00")", R"("\uzzzz")", R"("\x")", "\"\\ud83d", "{\"a\":1,}", "\"\n\""})
+        if (parseWire(bad).ok) return std::string("should fail: ") + bad;
+    CHECK(!parse(R"("\ud83d\u0041")").ok);
+    CHECK(parse(stringify(parseWire(R"({"k":"\ud800"})").value)).ok);
+    return "";
+}
+
+TEST(json_Escapes_Between_Plain_Runs_Keep_Every_Byte) {
+    // Both directions copy unescaped runs whole: check each boundary, at the
+    // start, middle and end of a string and next to another escape.
+    std::string text = "\"plain\\\\run\n\ttail çé \x01\x02 mid\x1f";
+    CHECK_EQ(stringify(Value(text)), std::string(R"("\"plain\\\\run\n\ttail çé \u0001\u0002 mid\u001f")"));
+    for (const std::string& s : {text, std::string(), std::string("x"), std::string("\n"), std::string("a\n"),
+                                 std::string("\na"), std::string(100000, 'q') + "\"" + std::string(70000, 'z')}) {
+        auto back = parse(stringify(Value(s)));
+        CHECK(back.ok);
+        CHECK_EQ(back.value.asStr(), s);
+    }
+    CHECK_EQ(parse(R"("\u00e9x\u00e9\u00e9y")").value.asStr(), std::string("éxééy"));
+    CHECK(!parse("\"run then raw\x01control\"").ok);
+    CHECK(!parse("\"run then end").ok);
+    CHECK(!parse("\"run then backslash\\").ok);
+    // Growing an array of large values must move them, never copy.
+    static_assert(std::is_nothrow_move_constructible_v<Value>);
+    return "";
+}
+
 TEST(json_Structures) {
     auto v = parse(R"({"a":[1,2,{"b":null}],"c":{}})");
     CHECK(v.ok);
@@ -121,5 +159,18 @@ TEST(json_Serialize_Numbers_Outside_Long_Long_Stay_Finite) {
     CHECK_EQ(stringify(parse("42").value), std::string("42"));
     CHECK_EQ(stringify(parse("-42").value), std::string("-42"));
     CHECK_EQ(stringify(parse("0").value), std::string("0"));
+    return "";
+}
+
+TEST(json_Merge_Patch_Follows_Rfc_7386) {
+    auto merged = [](const char* target, const char* patch) {
+        auto t = json::parse(target).value;
+        json::mergePatch(t, json::parse(patch).value);
+        return json::stringify(t);
+    };
+    CHECK_EQ(merged(R"({"a":{"b":1,"c":2}})", R"({"a":{"b":3,"c":null},"d":[1]})"), std::string(R"({"a":{"b":3},"d":[1]})"));
+    CHECK_EQ(merged(R"({"a":[1,2]})", R"({"a":{"x":null,"y":1}})"), std::string(R"({"a":{"y":1}})"));
+    CHECK_EQ(merged(R"({"a":1})", R"("text")"), std::string(R"("text")"));
+    CHECK_EQ(merged(R"({"a":1})", R"({"missing":null})"), std::string(R"({"a":1})"));
     return "";
 }

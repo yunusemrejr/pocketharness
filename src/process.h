@@ -22,9 +22,13 @@ struct SpawnOpts {
     long timeoutMs = 0;                    // 0 = no timeout
     size_t outLimit = 1 << 20;             // per-stream capture cap
     bool stopOnLimit = false;             // provider streams: reject oversized responses
+    // Bytes of each stream kept in SpawnResult; onChunk still sees everything
+    // up to outLimit. For streams that are consumed as they arrive.
+    size_t keepLimit = SIZE_MAX;
     std::function<void()> childSetup;      // runs in child before exec (async-safe only)
     std::function<void(std::string_view, bool isErr)> onChunk;  // capped at outLimit per stream
     std::atomic<bool>* cancel = nullptr;   // set true to kill child
+    const bool* enough = nullptr;          // onChunk sets it once the rest is not needed: stop, not a failure
     long terminateGraceMs = 750;           // TERM cleanup before KILL; bounded to 0..5000
     // After the leader exits, wait at most this long for inherited pipes to
     // close (background children keep them open). -1 = wait for EOF.
@@ -44,6 +48,7 @@ struct SpawnResult {
     bool timedOut = false;
     bool cancelled = false;
     bool truncated = false;  // output hit outLimit
+    bool stopped = false;    // `enough` was set; out holds what arrived before
     bool detached = false;   // leader exited; background children still held the pipes
     std::string out;
     std::string err;

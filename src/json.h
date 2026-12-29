@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -16,7 +17,8 @@ namespace json {
 
 struct Value;
 using Array = std::vector<Value>;
-using Object = std::map<std::string, Value>;  // map: deterministic key order
+// map: deterministic key order. Transparent compare: lookups never allocate.
+using Object = std::map<std::string, Value, std::less<>>;
 
 struct Value {
     using Storage =
@@ -61,6 +63,13 @@ struct Value {
 
 // Parse one complete JSON document. Trailing garbage is an error.
 Result<Value> parse(std::string_view text);
+// Same grammar, for payloads another program produced: an unpaired UTF-16
+// surrogate escape becomes U+FFFD instead of rejecting the whole document. One
+// broken emoji in a stream must not discard an otherwise good model reply.
+Result<Value> parseWire(std::string_view text);
+
+// RFC 7386 merge patch: objects merge key by key, null deletes, else replaces.
+void mergePatch(Value& target, const Value& patch);
 
 // Serialize valid UTF-8 JSON, replacing invalid string bytes with U+FFFD.
 // pretty=true emits indented JSON. Valid UTF-8 strings remain byte-identical.
