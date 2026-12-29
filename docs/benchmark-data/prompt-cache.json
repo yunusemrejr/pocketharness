@@ -1,0 +1,249 @@
+{
+  "measurement": "simulated caches and a scripted model; no provider was contacted",
+  "benchmark": "tests/benchmark_cache.cpp",
+  "before_commit": "b4824a7178b0f2d3a282c59d30dfcdef7f9676b2",
+  "before": {
+    "automatic": {
+      "cached_tokens": 1523328,
+      "compactions": 0,
+      "hit_percent": 96.3,
+      "output_tokens": 50576,
+      "prompt_tokens": 1582272,
+      "relative_cost": 464157,
+      "requests": 54,
+      "stored_tokens": 0
+    },
+    "automatic_compaction": {
+      "cached_tokens": 1165056,
+      "compactions": 4,
+      "hit_percent": 86.2,
+      "output_tokens": 89580,
+      "prompt_tokens": 1350871,
+      "relative_cost": 750221,
+      "requests": 94,
+      "stored_tokens": 0
+    },
+    "automatic_double": {
+      "cached_tokens": 2496512,
+      "compactions": 0,
+      "hit_percent": 94.1,
+      "output_tokens": 92312,
+      "prompt_tokens": 2654032,
+      "relative_cost": 868731,
+      "requests": 96,
+      "stored_tokens": 0
+    },
+    "claude": {
+      "cached_tokens": 1505928,
+      "compactions": 0,
+      "hit_percent": 96.5,
+      "output_tokens": 50576,
+      "prompt_tokens": 1560728,
+      "relative_cost": 471973,
+      "requests": 54,
+      "stored_tokens": 54800
+    },
+    "claude_compaction": {
+      "cached_tokens": 1149684,
+      "compactions": 4,
+      "hit_percent": 86.2,
+      "output_tokens": 89580,
+      "prompt_tokens": 1333588,
+      "relative_cost": 792748,
+      "requests": 94,
+      "stored_tokens": 183904
+    },
+    "claude_double": {
+      "cached_tokens": 2224652,
+      "compactions": 0,
+      "hit_percent": 84.9,
+      "output_tokens": 92312,
+      "prompt_tokens": 2620466,
+      "relative_cost": 1177851,
+      "requests": 96,
+      "stored_tokens": 392046
+    },
+    "claude_openrouter": {
+      "cached_tokens": 0,
+      "compactions": 0,
+      "hit_percent": 0,
+      "output_tokens": 16076,
+      "prompt_tokens": 1582272,
+      "relative_cost": 1662652,
+      "requests": 54,
+      "stored_tokens": 0
+    },
+    "claude_openrouter_compaction": {
+      "cached_tokens": 0,
+      "compactions": 4,
+      "hit_percent": 0,
+      "output_tokens": 33080,
+      "prompt_tokens": 1350871,
+      "relative_cost": 1516271,
+      "requests": 94,
+      "stored_tokens": 0
+    },
+    "claude_openrouter_double": {
+      "cached_tokens": 0,
+      "compactions": 0,
+      "hit_percent": 0,
+      "output_tokens": 54812,
+      "prompt_tokens": 2654032,
+      "relative_cost": 2928092,
+      "requests": 96,
+      "stored_tokens": 0
+    },
+    "per_effort": {
+      "cached_tokens": 1421312,
+      "compactions": 0,
+      "hit_percent": 89.8,
+      "output_tokens": 16076,
+      "prompt_tokens": 1582272,
+      "relative_cost": 383471,
+      "requests": 54,
+      "stored_tokens": 0
+    },
+    "per_effort_compaction": {
+      "cached_tokens": 1061632,
+      "compactions": 4,
+      "hit_percent": 78.6,
+      "output_tokens": 33080,
+      "prompt_tokens": 1350871,
+      "relative_cost": 560802,
+      "requests": 94,
+      "stored_tokens": 0
+    },
+    "per_effort_double": {
+      "cached_tokens": 2387840,
+      "compactions": 0,
+      "hit_percent": 90,
+      "output_tokens": 54812,
+      "prompt_tokens": 2654032,
+      "relative_cost": 779036,
+      "requests": 96,
+      "stored_tokens": 0
+    }
+  },
+  "after": {
+    "automatic": {
+      "cached_tokens": 1523328,
+      "compactions": 0,
+      "hit_percent": 96.3,
+      "output_tokens": 50576,
+      "prompt_tokens": 1582272,
+      "relative_cost": 464157,
+      "requests": 54,
+      "stored_tokens": 0
+    },
+    "automatic_compaction": {
+      "cached_tokens": 1257088,
+      "compactions": 4,
+      "hit_percent": 91.3,
+      "output_tokens": 89580,
+      "prompt_tokens": 1376196,
+      "relative_cost": 692717,
+      "requests": 94,
+      "stored_tokens": 0
+    },
+    "automatic_double": {
+      "cached_tokens": 2562816,
+      "compactions": 0,
+      "hit_percent": 96,
+      "output_tokens": 92312,
+      "prompt_tokens": 2670448,
+      "relative_cost": 825474,
+      "requests": 96,
+      "stored_tokens": 0
+    },
+    "claude": {
+      "cached_tokens": 1505928,
+      "compactions": 0,
+      "hit_percent": 96.5,
+      "output_tokens": 50576,
+      "prompt_tokens": 1560728,
+      "relative_cost": 471973,
+      "requests": 54,
+      "stored_tokens": 54800
+    },
+    "claude_compaction": {
+      "cached_tokens": 1245669,
+      "compactions": 4,
+      "hit_percent": 91.8,
+      "output_tokens": 89580,
+      "prompt_tokens": 1357620,
+      "relative_cost": 712406,
+      "requests": 94,
+      "stored_tokens": 111951
+    },
+    "claude_double": {
+      "cached_tokens": 2534236,
+      "compactions": 0,
+      "hit_percent": 96.1,
+      "output_tokens": 89312,
+      "prompt_tokens": 2636100,
+      "relative_cost": 826372,
+      "requests": 96,
+      "stored_tokens": 98096
+    },
+    "claude_openrouter": {
+      "cached_tokens": 1424555,
+      "compactions": 0,
+      "hit_percent": 90,
+      "output_tokens": 16076,
+      "prompt_tokens": 1582272,
+      "relative_cost": 419982,
+      "requests": 54,
+      "stored_tokens": 157717
+    },
+    "claude_openrouter_compaction": {
+      "cached_tokens": 1158820,
+      "compactions": 4,
+      "hit_percent": 84.2,
+      "output_tokens": 30080,
+      "prompt_tokens": 1376196,
+      "relative_cost": 538002,
+      "requests": 94,
+      "stored_tokens": 217376
+    },
+    "claude_openrouter_double": {
+      "cached_tokens": 2368443,
+      "compactions": 0,
+      "hit_percent": 88.7,
+      "output_tokens": 54812,
+      "prompt_tokens": 2670448,
+      "relative_cost": 887464,
+      "requests": 96,
+      "stored_tokens": 298219
+    },
+    "per_effort": {
+      "cached_tokens": 1421312,
+      "compactions": 0,
+      "hit_percent": 89.8,
+      "output_tokens": 16076,
+      "prompt_tokens": 1582272,
+      "relative_cost": 383471,
+      "requests": 54,
+      "stored_tokens": 0
+    },
+    "per_effort_compaction": {
+      "cached_tokens": 1153664,
+      "compactions": 4,
+      "hit_percent": 83.8,
+      "output_tokens": 30080,
+      "prompt_tokens": 1376196,
+      "relative_cost": 488298,
+      "requests": 94,
+      "stored_tokens": 0
+    },
+    "per_effort_double": {
+      "cached_tokens": 2454144,
+      "compactions": 0,
+      "hit_percent": 91.9,
+      "output_tokens": 54812,
+      "prompt_tokens": 2670448,
+      "relative_cost": 735778,
+      "requests": 96,
+      "stored_tokens": 0
+    }
+  }
+}

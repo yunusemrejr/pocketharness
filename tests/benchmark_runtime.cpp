@@ -1,4 +1,5 @@
 // Offline runtime measurements. Provider requests below are deterministic fixtures.
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 
@@ -40,6 +41,27 @@ int main() {
             for (auto& event : sseSplit(std::string_view(stream).substr(i, 31), carry)) decoded += event;
         report["fragmented_sse"] = json::Object{{"input_bytes", (long)stream.size()}, {"chunk_bytes", 31},
             {"elapsed_us", elapsedUs(start)}, {"correct", decoded == std::string(1u << 20, 'x') && carry.empty()}};
+    }
+    {
+        // A long conversation is written once per request and read back from
+        // every saved session: mostly plain text, some of it escaped.
+        std::string text;
+        while (text.size() < (1u << 20)) text += "\tif (value == \"x\") return parse(line, column);  // ordinary source text\n";
+        const json::Value message = json::Object{{"role", "tool"}, {"content", text}};
+        std::string wire;
+        long written = 1L << 40, readBack = written;
+        bool same = true;
+        for (int i = 0; i < 9; ++i) {  // the fastest of a few: the rest is the machine
+            auto start = std::chrono::steady_clock::now();
+            wire = json::stringify(message);
+            written = std::min(written, elapsedUs(start));
+            start = std::chrono::steady_clock::now();
+            auto parsed = json::parse(wire);
+            readBack = std::min(readBack, elapsedUs(start));
+            same &= parsed.ok && parsed.value.at("content").asStr() == text;
+        }
+        report["wire_json"] = json::Object{{"text_bytes", (long)text.size()}, {"wire_bytes", (long)wire.size()},
+            {"stringify_us", written}, {"parse_us", readBack}, {"correct", same}};
     }
     {
         AgentOpts opts;
@@ -128,6 +150,7 @@ int main() {
             {"stopped", !error.empty()}, {"history_valid", validateHistory(agent.messages()).empty()}};
     }
     bool correct = report.at("fragmented_sse").at("correct").asBool() &&
+        report.at("wire_json").at("correct").asBool() &&
         report.at("context_queries").at("correct").asBool() &&
         report.at("resume_context").at("wire_equal").asBool() &&
         report.at("alternating_failures").at("stopped").asBool() &&

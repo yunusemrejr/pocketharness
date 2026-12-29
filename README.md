@@ -5,7 +5,7 @@
 A deliberately tiny, Linux-native coding-agent harness in a single C++ binary.
 It feels like Pi when used interactively — a chat TUI, slash commands,
 autonomous goals — but there is no framework underneath: no SDKs, no
-runtimes, no plugins, no MCP, no orchestration layers, no dependency jungle,
+runtimes, no plugins, no orchestration layers, no dependency jungle,
 and no other languages in the box. One competent engineer should be able to
 understand essentially the entire architecture in an afternoon.
 
@@ -98,6 +98,7 @@ pocket --resume ID      # continue a specific saved session
 pocket --sessions       # list workspaces, active/idle sessions, previews
 pocket -g "make the settings page elegant and fix the save bug"   # autonomous goal
 pocket --models flash   # fuzzy-search the live catalog (pocket --refresh-catalog)
+pocket --mcp            # start your MCP servers and list their tools
 pocket kit              # native superpowers (also available to the model)
 ```
 
@@ -112,7 +113,7 @@ export OPENROUTER_API_KEY=...     # also enables the Span/Jev judges
 
 Slash commands: `/models` (assign main · fast · fallback · review · subagent, fuzzy
 search over the catalog) `/model` `/goal` `/queue` `/thinking` `/double` `/compact` `/reminder` `/undo`
-`/skills` `/session` `/sessions` `/resume` `/brain` `/catalog` `/security` `/help` `/quit`. Keys: Enter submits, Ctrl-J/Alt-Enter newline,
+`/skills` `/mcp` `/session` `/sessions` `/resume` `/brain` `/catalog` `/security` `/help` `/quit`. Keys: Enter submits, Ctrl-J/Alt-Enter newline,
 Up/Down history, Esc pauses work, Ctrl-C cancels (idle empty prompt quits), Ctrl-D quits.
 Paste is bracketed (multi-line paste never submits early); the pinned bottom
 bar shows the input box, full provider/model/thinking, combined metered cost,
@@ -295,6 +296,7 @@ write. Without Landlock they refuse to run shell commands.
 ## The five tools
 
 The model-facing surface is exactly: `read` `write` `edit` `bash` `skill`.
+A sixth, `mcp`, exists only while you have [MCP servers](#mcp-servers) configured.
 
 Sessions work autonomously by default: implement, verify, and finish the requested
 work. `max_rounds` bounds one work chunk; new successful observations allow another
@@ -432,6 +434,88 @@ with explicit omission markers. Uncertain evidence makes quality judgments
 unknown, so normal review still runs. Fixed cutoffs are routing policy, not
 measured error guarantees; a tiny local LM cannot approve completion.
 
+## MCP servers
+
+`mcpServers` in the **user** config names Model Context Protocol servers, with
+the keys other clients use:
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": { "Authorization": "Bearer ${GITHUB_MCP_TOKEN}" },
+      "description": "issues, pull requests, code search"
+    },
+    "notes": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "~/notes"],
+      "allow_write": ["~/notes"]
+    }
+  }
+}
+```
+
+`pocket --mcp` starts them and prints what the model would read, `pocket --mcp
+notes` does it for one; `/mcp` shows their state in a session.
+
+Prefer a CLI through `bash` where one exists. MCP earns its place for two things
+a command cannot do: hold a credential the model's shell must not be able to
+read, and keep state (a browser page, a transaction) from one call to the next.
+
+**One tool, not a hundred.** The model gets a single `mcp` tool whose definition
+lists server names and your descriptions, nothing else. It asks a server what it
+offers, receives one line of signature per tool, then calls one. What servers
+offer therefore costs context only when it is needed, and a server that starts
+late, crashes or changes its tools never touches the cached prompt prefix.
+
+**Lifetime.** A server starts when first used and stays up until the session
+ends. If it dies, the next call starts it again and tells the model that earlier
+state is gone; the outcome of a call that was under way is reported as unknown,
+and the call is not repeated. Both generations of the protocol work, over stdin/stdout and
+streamable HTTP: stateless requests (2026-07-28) and `initialize` sessions
+(2024-11-05 to 2025-11-25). The older SSE transport does not.
+
+**Authority.** A server runs in the same sandbox as a bash command, with its own
+grants instead of the model's:
+
+- It gets the environment variables its `env` names and no others, not even
+  those in `expose_env`. Write secrets as `${NAME}`, taken from the environment
+  or `~/.config/pocketharness/env`; a literal value that looks like a credential
+  is refused. Secrets are masked in everything the server returns.
+- It reads the workspace, its own program and the files or directories that
+  `args` and `env` name; it writes the workspace, session scratch and `/tmp`.
+  Anything else takes `allow_read` or `allow_write`.
+- Its home is a private directory that only this server sees, for caches and
+  logins. The model's shell can read neither that home nor the server's
+  environment.
+- `"network": false` or `--offline` cuts it off. HTTP servers are not available
+  with `--offline`.
+- Tools a server marks as destructive ask for approval like a dangerous command;
+  in `-p` they need `--allow-destructive` or an entry in `autoApprove`.
+- Projects cannot add servers: `mcpServers` in `.pocket/config.json` is ignored
+  with a warning and a checkout's `.mcp.json` is never read. Recursive `pocket`
+  processes get none.
+
+Keys beyond `command`/`args`/`env`/`cwd` and `url`/`headers`:
+
+| Key | Effect |
+| --- | --- |
+| `description` | Tells the model when to look at this server |
+| `tools` | Offer only tools matching one of these globs |
+| `autoApprove` | Destructive tools (globs) that run without asking |
+| `allow_read`, `allow_write` | More paths, as lists |
+| `network` | `false` denies network access |
+| `timeout` | Seconds a call may take (default 120) |
+| `disabled` | `true` keeps the entry without using it |
+
+`cwd` defaults to the server's home; `"."` is the workspace. Images a server
+returns are shown to the model, other bytes and results over 12,000 bytes are
+saved in session scratch. A server that needs a browser login works through
+`"command": "npx", "args": ["-y", "mcp-remote", "https://…"]`. Behind a proxy that
+inspects TLS, Node servers need `"NODE_EXTRA_CA_CERTS": "/path/ca.pem"` in `env`.
+Prompts, sampling, elicitation and roots are not supported.
+
 ## Configuration
 
 One transparent user config, optional project overlay. See
@@ -439,7 +523,7 @@ One transparent user config, optional project overlay. See
 
 ```
 ~/.config/pocketharness/config.json
-./.pocket/config.json                  # models/aliases only, never providers
+./.pocket/config.json                  # models/aliases only, never providers or MCP servers
 ```
 
 ```json
@@ -510,7 +594,7 @@ Disk guard: a bash command is stopped when it consumes more than
 watchdog also stops backgrounded tool processes when free space is below the
 reserve and still falling. `0` disables a check.
 
-Security-sensitive keys (`providers`, `tool_network`, `allow_read`,
+Security-sensitive keys (`providers`, `mcpServers`, `tool_network`, `allow_read`,
 `allow_write`, `expose_env`, `local_lm`, hooks, timeouts, `max_rounds`, disk limits) from **project**
 config are ignored
 with a warning — a repository must never silently escalate its own authority,
@@ -520,7 +604,8 @@ local daemons; `key_env` must be a shell variable name, and may be omitted
 entirely for loopback providers (LM Studio / Ollama / llama.cpp run keyless
 by default — no dummy key needed). IPv4 loopback addresses and `[::1]` are
 validated as addresses; names such as `127.attacker.example` are rejected. Invalid config
-produces precise errors, never silent guesses.
+produces precise errors, never silent guesses; a key that nothing reads (a typo,
+usually) is named in a warning.
 
 ```json
 {
@@ -543,10 +628,25 @@ Responses API. Use `provider:model-id` directly. The local presets point to loop
 ports 11434, 1234, and 8080 respectively. Install/load the model in your server;
 PocketHarness does not start a model daemon or allocate its GPU memory.
 
-Model aliases can tune compatibility without another provider implementation:
+An entry without `base_url` adjusts the built-in provider of that name; with it,
+the entry stands alone. Nothing about an endpoint needs code:
 
 ```json
 {
+  "providers": {
+    "openrouter": { "cache_ttl": "1h" },
+    "gateway": {
+      "protocol": "anthropic",
+      "base_url": "https://llm.example.com/v1",
+      "key_env": "GATEWAY_KEY",
+      "auth_header": "Authorization",
+      "headers": { "X-Team": "search", "X-Tenant": "${TENANT_TOKEN}" },
+      "query": { "api-version": "2026-11-01" },
+      "session_key": "header:X-Session-Id",
+      "timeout": 1200,
+      "price": { "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75 }
+    }
+  },
   "models": {
     "small": {
       "provider": "ollama", "model": "qwen3:8b",
@@ -554,19 +654,34 @@ Model aliases can tune compatibility without another provider implementation:
       "reasoning": "effort", "stream_usage": true
     },
     "claude": {
-      "provider": "anthropic", "model": "claude-sonnet-4-6",
-      "max_tokens": 8192, "reasoning": "adaptive", "prompt_cache": true
+      "provider": "gateway", "model": "claude-opus-5-6",
+      "max_tokens": 32000, "body": { "metadata": { "user_id": "pocket" } }
     }
   }
 }
 ```
 
-`reasoning` accepts `auto`, `effort`, `budget`, `adaptive`, or `none` (omit
-reasoning controls for models that reject them). `budget`/`adaptive` apply to
-Anthropic; OpenAI-compatible servers use effort. `token_parameter` chooses
-`max_tokens` or `max_completion_tokens` (the built-in OpenAI provider uses the
-latter). Set `stream_usage: false` for older compatible servers. `prompt_cache`
-controls Anthropic automatic caching and OpenAI cache keys; it defaults to true.
+About the endpoint (`providers` only):
+
+| Key | Effect |
+| --- | --- |
+| `headers`, `query` | Sent with every request. `${NAME}` inserts a secret; `""` drops a header pocket would send |
+| `auth_header` | Header that carries the key. `Authorization` gets a `Bearer` prefix |
+| `session_key` | How the endpoint pins a conversation to its warm cache: a body field, `header:Name` or `none`. Set for the hosts that document one |
+| `timeout` | Seconds one model request may take (default 600) |
+
+About a model (in `models`, or in `providers` as defaults for all of theirs):
+
+| Key | Effect |
+| --- | --- |
+| `max_tokens`, `token_parameter` | Reply budget, and whether it travels as `max_tokens` or `max_completion_tokens` |
+| `reasoning` | `auto`, `effort`, `budget`, `adaptive` or `none` (send no reasoning controls). `auto` knows which Claude versions take an effort and which a token budget |
+| `stream_usage` | `false` for old servers that reject `stream_options` |
+| `prompt_cache` | `false` turns caching hints off. `"explicit"` sends `cache_control` markers to a gateway pocket does not recognize as needing them |
+| `cache_ttl` | `"1h"` keeps marked prefixes for an hour instead of five minutes, at a higher write price: worth it when you pause for longer than that |
+| `body` | Extra request fields, merged last. `null` removes one |
+| `price` | USD per 1M tokens, for cost estimates where the catalog has none |
+
 Matching explicit `provider:model` specs inherit the alias settings too.
 
 `--max-tokens N` overrides the model's completion budget for this invocation.
@@ -596,9 +711,11 @@ without edits. A model the catalog marks as non-reasoning never receives
 effort parameters.
 
 **Learned quirks.** When a provider rejects a request with a recognizable
-400 (unsupported reasoning effort, `stream_options`, the wrong max-token
-parameter), the harness records the quirk for that model in `brain.json`
-and retries without it — once, then forever after. Per-route EWMA
+400 (a reasoning level it does not know, `stream_options`, cache markers, the
+wrong max-token parameter, more reply tokens than the model can produce), the
+harness records what that model accepts in `brain.json` and retries — once,
+then forever after. A prompt that turns out too long for the model is summarized
+and sent again, and its real window is remembered for the session. Per-route EWMA
 health (provider, model and explicit routing; week-old data expires) is tracked
 the same way (`/brain`), so two models behind one gateway are judged separately.
 
@@ -617,8 +734,8 @@ restored by `--resume`); new sessions start from config unless `-m`/`-t` say
 otherwise, so concurrent sessions never affect each other.
 HTTPS is done by invoking the installed **`curl` binary** (argv-based, never
 shell strings, HTTPS-only protocol lock + TLS 1.2+ for `https://` URLs).
-Per request, the harness stages body, response headers, and the secret
-bearer (`-K` config, 0600) in a fresh parent-only directory under the state
+Per request, the harness stages the body and curl's settings (`-K` config,
+0600: URL, headers and key) in a fresh parent-only directory under the state
 dir; the key never appears in argv, logs, sessions, child environments, or
 any child-visible filesystem. The staging dir is unlinked after each
 request. PocketHarness ships no TLS/HTTP stack of its own.
@@ -634,22 +751,26 @@ Thinking levels: `adaptive/auto/off/none/minimal/low/medium/high/xhigh/max`
 for a new instruction, an overseer nudge, a failed tool or a fresh compaction,
 `medium` right after edits (checking them), `low` while reading successfully.
 Anthropic wires stay at one level there, because changing thinking settings
-invalidates their message cache. `auto` and `off` omit effort controls;
+invalidates their message cache. Where OpenAI-style caches are keyed by level
+too (documented for OpenAI, learned from the token counts elsewhere), a level is
+only lowered when the reasoning saved outweighs reading the conversation again.
+`auto` and `off` omit effort controls;
 `none` explicitly disables reasoning where supported. DeepSeek also receives
-its thinking toggle. `max` is sent as `max`; use `xhigh` when that is the model's
-supported maximum. Each endpoint decides which levels its model supports.
-Anthropic manual budgets always stay below the output limit; use
-`reasoning: "adaptive"` for models using adaptive thinking.
+its thinking toggle. A level the model rejects becomes the nearest one it takes.
+Claude 4.6 and later get an effort, older versions a token budget below the
+output limit; `reasoning` in the config overrides that.
 
 Reasoning streams dimly in the TUI and to stderr in `-p`. Continuation data
 (DeepSeek reasoning, OpenRouter reasoning details, Anthropic signed thinking
-blocks) survives tool calls and resume, and is only replayed to its originating
-provider/model. This data is stored in the private session log. Multiple
+blocks, Gemini tool-call signatures) survives tool calls and resume, and is only
+replayed to its originating provider/model. Blocks that are only valid in an
+unedited conversation are dropped once compaction has edited it. This data is stored in the private session log. Multiple
 Anthropic tool results are grouped into one user message.
 
 Malformed, errored, empty, incomplete, or oversized streams fail locally; partial
 tool calls are never executed. Servers returning ordinary JSON despite
-`stream: true` are supported. Transport responses are bounded to 8 MiB.
+`stream: true` are supported. A refusal is reported as one, not as an empty
+answer. Responses are bounded to 8 MiB, streams to 128 MiB on the wire.
 
 Context windows resolve live: unless a model pins `"context"` explicitly,
 the harness `GET`s `{base}/models` once per endpoint per process (`{"data"}`, bare
@@ -663,20 +784,31 @@ PocketHarness keeps prompt prefixes stable by design:
 
 - The system prompt is **frozen** at session start (sidecar
   `<id>.meta.json`) and reused byte-identically on `--resume`.
-- Tool schemas and ordering never change mid-session.
+- Tool schemas and ordering never change mid-session, whatever MCP servers
+  offer. `/double` streams send the same schemas (and refuse to act on them), so
+  both streams and the main loop read one cached conversation.
 - Messages are append-only; skills arrive as tool results at the tail, never
   spliced into the prefix. No timestamps, metrics, or dynamic data pollute
   the prefix. Serialization is deterministic.
-- OpenRouter requests carry a stable `session_id`; OpenAI requests carry a
-  stable `prompt_cache_key`. Anthropic requests enable automatic caching.
-- DeepSeek `prompt_cache_hit/miss_tokens`, OpenRouter `cached_tokens`/`cost`,
-  and Anthropic cache reads are parsed and shown in `/session` and `-p`
+- Endpoints that cache only what is marked get markers on the system prompt and
+  the end of the conversation: every Anthropic-protocol provider, and Claude and
+  Qwen through OpenRouter. The others cache unasked and get no markers.
+  One-off prompts (briefs, audits, reviews) are never marked, since a cache
+  entry nobody reads costs extra.
+- Requests of a session are pinned to the machine that holds its cache, the way
+  each host documents: `session_id` (OpenRouter), `prompt_cache_key` (OpenAI,
+  Moonshot, Kimi, Fireworks), `x-grok-conv-id` (xAI), `x-session-affinity`
+  (Cloudflare), or your `session_key`.
+- Cache reads and writes are parsed from DeepSeek, OpenRouter, OpenAI and
+  Anthropic usage, priced separately, and shown in `/session` and `-p`
   stderr output. Unreported = unknown, never inferred.
 
 Compaction legitimately establishes a new prefix; afterwards the new prefix
 stays stable again. The threshold adapts: with measured cache reuse
 (resent context is cheap) compaction waits until 90% of the window;
-without it, it runs at 75%, summarized by the cheaper `fast` model.
+without it, it runs at 75%. The summary comes from the `fast` model if you
+assigned one. Otherwise the main model writes it inside the cached conversation,
+where it reads everything for less than an excerpt costs in a request of its own.
 Byte-identical large tool results are replaced by a reference to the
 earlier call, and oversized outputs (12–48 KB) are distilled by Jev,
 which keeps the chunks relevant to the task (errors always kept) instead
@@ -687,7 +819,8 @@ Tool results are capped **once**, keeping their head and tail within 12k bytes.
 Appending more messages never shrinks or rewrites earlier results. Full results
 stay on disk, while bounded copies keep memory and subsequent requests small.
 Actual reuse still depends on the provider, cache lifetime, and minimum prefix
-size; no cache-hit rate is promised.
+size; no cache-hit rate is promised. [docs/prompt-caching.md](docs/prompt-caching.md)
+has simulated hit rates and what to check when yours stay low.
 
 JSON serialization preserves valid UTF-8 and replaces invalid bytes with `�`,
 including truncated characters and raw bytes in older session logs. This prevents
@@ -845,6 +978,7 @@ Default posture:
 Workspace read/write        YES (that is the agent's job)
 Session tmp                 YES (narrow; never holds secrets)
 State dir / sessions        PARENT ONLY (except scoped workspace notices)
+MCP server env and home     THAT SERVER ONLY
 System binaries/libraries   read/execute
 $HOME, ~/.ssh, other repos  NO by default
 Provider network (harness)  YES (confined curl, brokered key)
@@ -876,12 +1010,16 @@ Mechanisms (a few Linux primitives, not a policy framework):
   `pocket` reads those from `$TMPDIR/pocket.parent`), and keys never appear
   in argv, logs, or session files.
 - **NO_NEW_PRIVS** on every model child; setuid/sudo gains impossible.
+  Under `--allow-root` a child keeps only the capabilities that working on other
+  users' files takes. Without that, root could read the environment of `pocket`
+  and every other process, keys included.
 - **Sanitized environment**: default-deny allowlist (`PATH HOME USER LANG
   TERM PWD TMPDIR ...` + `LC_*`); `*_API_KEY/*_TOKEN/*_SECRET/AWS_*/SSH_*`
   never pass. Deliberate passthrough only via user-level `expose_env`
   (with a stderr warning for secret-looking names).
-- **Network isolation** via seccomp (INET sockets fail `ECONNREFUSED`,
-  `AF_UNIX` untouched, foreign-arch syscalls kill the process), enforced
+- **Network isolation** via seccomp (only local socket families remain, `INET`
+  fails with `ECONNREFUSED`; io_uring, which opens sockets on its own, reports
+  itself missing; foreign-arch syscalls kill the process), enforced
   without privileges and inherited by the whole subtree. Applies only under
   `--offline`; `seccomp unavailable` is reported, not hidden. On kernels
   without seccomp the guard + parent-net propagation are the backstop.
@@ -924,7 +1062,7 @@ and provider keys stay out of the model environment.
 ~/src/pocketharness/                 source / Git repo
 ~/.local/bin/pocket                  installed executable
 ~/.config/pocketharness/config.json  user config (+ roles.json, env, system.md, wisdom.md, skills/)
-~/.local/share/pocketharness/        sessions, catalog.json, brain.json, bundled skills
+~/.local/share/pocketharness/        sessions, catalog.json, brain.json, bundled skills, mcp/ (server homes)
 ~/.cache/pocketharness/              disposable cache
 ```
 
@@ -938,18 +1076,21 @@ make clean
 
 Tests require localhost sockets and a writable checkout for isolated fixtures.
 They use synthetic provider responses and make no paid model calls. CI builds
-with GCC and Clang, then runs the sanitizer suite.
+with GCC and Clang, then runs the sanitizer suite. `make bench-cache` checks that
+sessions keep reading their prompts from the cache.
 
 ## Anti-goals (the constitution)
 
-No extension/plugin API, event bus, MCP, dependency graph, swarms,
+No extension/plugin API, event bus, dependency graph, swarms,
 subagent/workflow frameworks, embedded browser runtime, vector database,
 telemetry, capability registries, Linux-command wrappers, DI frameworks,
 or enterprise ceremony. No libcurl/Boost/ncurses/OpenSSL linkage, no
 SQLite, no second language in the harness. What bigger harnesses build as
 subsystems — councils, observers, guardians, memory, model routing,
 indexing — exists here only as a few bounded functions in the core, each
-replaceable by deleting it. Boring function > framework; struct >
+replaceable by deleting it. MCP is a client in one file and one tool in the
+prompt, there because no command can keep a credential from the shell that runs
+it: PocketHarness never becomes a server, and ships and recommends none. Boring function > framework; struct >
 hierarchy; file > service; subprocess > plugin; Linux primitive > custom
 subsystem; deletion > abstraction.
 

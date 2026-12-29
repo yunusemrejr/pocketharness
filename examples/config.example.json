@@ -2,20 +2,22 @@
   "default_model": "glm",
   "thinking": "auto",
   "providers": {
-    "orcarouter": {
-      "protocol": "openai",
-      "base_url": "https://api.orcarouter.ai/v1",
-      "key_env": "ORCAROUTER_API_KEY"
-    },
     "openrouter": {
-      "protocol": "openai",
-      "base_url": "https://openrouter.ai/api/v1",
-      "key_env": "OPENROUTER_API_KEY"
+      "timeout": 900
     },
-    "deepseek": {
+    "gateway": {
       "protocol": "openai",
-      "base_url": "https://api.deepseek.com/v1",
-      "key_env": "DEEPSEEK_API_KEY"
+      "base_url": "https://llm.example.com/v1",
+      "key_env": "GATEWAY_KEY",
+      "headers": {
+        "X-Team": "search"
+      },
+      "session_key": "header:X-Session-Id",
+      "price": {
+        "input": 1,
+        "output": 5,
+        "cache_read": 0.1
+      }
     }
   },
   "models": {
@@ -36,9 +38,31 @@
     },
     "claude": {
       "provider": "anthropic",
-      "model": "claude-sonnet-4-6",
-      "max_tokens": 8192,
-      "reasoning": "adaptive"
+      "model": "claude-opus-5-6",
+      "max_tokens": 32000,
+      "cache_ttl": "1h"
+    }
+  },
+  "mcpServers": {
+    "notes": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "~/notes"
+      ],
+      "allow_write": [
+        "~/notes"
+      ],
+      "disabled": true
+    },
+    "github": {
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer ${GITHUB_MCP_TOKEN}"
+      },
+      "description": "issues, pull requests, code search",
+      "disabled": true
     }
   },
   "tool_network": false,

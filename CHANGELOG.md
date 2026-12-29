@@ -2,6 +2,73 @@
 
 ## Unreleased
 
+MCP servers, prompt caching that also works where pocket had none, richer
+provider entries, and less time spent between model and tool.
+
+**MCP**
+
+- `mcpServers` in the user config connects Model Context Protocol servers, over
+  stdin/stdout or streamable HTTP, both the 2026-07-28 protocol and `initialize`
+  sessions back to 2024-11-05. The model gets one `mcp` tool that names the
+  servers, so what they offer never enters the cached prefix, and nothing changes
+  for people who configure none.
+- A server runs confined like a bash command but holds its own credentials, in an
+  environment and home the model's shell cannot read. Projects cannot add
+  servers, secrets are masked in results, and tools marked destructive ask first.
+- `pocket --mcp [server]` and `/mcp [server]` show what is configured. See
+  [MCP servers](README.md#mcp-servers).
+
+**Prompt caching** ([measurements](docs/prompt-caching.md))
+
+- Mark the system prompt and the end of the conversation for Claude and Qwen
+  through OpenRouter, which cache nothing otherwise. In the simulation 90% of
+  such a session's prompt is now read from the cache instead of none of it.
+- `/double` streams send the main loop's tool schemas, so all three share one
+  cached conversation.
+- The main model writes compaction summaries inside the cached conversation when
+  no `fast` role is assigned, instead of paying full price for an excerpt.
+- Adaptive thinking no longer throws a cached conversation away to save a little
+  reasoning, on endpoints that file their cache by reasoning level.
+- Pin sessions the way each host documents (OpenRouter, OpenAI, Moonshot, Kimi,
+  Fireworks, xAI, Cloudflare), support `cache_ttl: "1h"`, price cache reads and
+  writes separately, and leave one-off prompts out of the cache.
+- `make bench-cache` measures all of this offline and fails when it regresses.
+
+**Providers**
+
+- Provider entries take `headers`, `query`, `auth_header`, `session_key`,
+  `timeout`, and defaults for all their models, among them `body` (extra request
+  fields) and `price`. An entry without `base_url` adjusts the built-in one.
+- Send Claude 4.6 and later an effort and older versions a token budget. Newer
+  ones rejected the budget, from which pocket wrongly learned that they cannot
+  think. A rejected level becomes the nearest supported one.
+- Fix the `kimi-coding` and `minimax` endpoints, model ids containing `@`, and
+  tool loops with Gemini, whose thought signatures were lost.
+- Summarize and resend a prompt that exceeds the model's real window, keep reply
+  budgets below what the model can produce, and report refusals as such.
+- Name misspelled config keys instead of ignoring them.
+
+**Sandbox**
+
+- With tool networking off, close three ways around the socket filter: io_uring,
+  the x32 call numbers and unusual address families.
+- Under `--allow-root`, take away the capabilities that let a command read other
+  processes' memory. `cat /proc/PID/environ` could show the API keys of `pocket`
+  itself. Ordinary users were never affected.
+
+**Efficiency**
+
+- Send requests over 1 MiB without waiting for `100 Continue`, a full second per
+  request with some servers.
+- Write and parse JSON in runs instead of single bytes, and hold streams no
+  longer than their events: building a 2 MB request takes about 40% less time,
+  processing a stream of 12,000 events 75% less.
+- Load the model catalog once instead of once per role, and wait for the disk
+  only where a conversation is at stake. A tool round in a conversation growing
+  to 2.4 MB costs pocket 21 ms instead of 71 (medians, instant local model).
+
+**Earlier in this cycle**
+
 - Preserve exact distilled/deduplicated model-visible tool results on resume,
   retaining raw receipts separately. Materialize referenced evidence before
   compaction removes its anchor, and reject references to shadowed call IDs.

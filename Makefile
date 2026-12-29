@@ -62,6 +62,12 @@ bench: tests/benchmark_agent
 bench-runtime: tests/benchmark_runtime
 	./tests/benchmark_runtime
 
+bench-cache: tests/benchmark_cache
+	./tests/benchmark_cache
+
+tests/benchmark_cache: tests/benchmark_cache.cpp $(TEST_LIB)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(TEST_LIB) $(LDLIBS)
+
 tests/benchmark_runtime: tests/benchmark_runtime.cpp $(TEST_LIB)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(TEST_LIB) $(LDLIBS)
 
@@ -76,8 +82,8 @@ tests/benchmark_retrieval: tests/benchmark_retrieval.cpp $(TEST_LIB)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(TEST_LIB) $(LDLIBS)
 
 clean:
-	rm -f $(OBJ) $(BIN) $(TEST_OBJ) $(TEST_BIN) tests/benchmark_agent tests/benchmark_agent.d tests/benchmark_retrieval tests/benchmark_retrieval.d tests/benchmark_runtime tests/benchmark_runtime.d $(OBJ:.o=.d) $(TEST_OBJ:.o=.d)
+	rm -f $(OBJ) $(BIN) $(TEST_OBJ) $(TEST_BIN) tests/benchmark_agent tests/benchmark_agent.d tests/benchmark_retrieval tests/benchmark_retrieval.d tests/benchmark_runtime tests/benchmark_runtime.d tests/benchmark_cache tests/benchmark_cache.d $(OBJ:.o=.d) $(TEST_OBJ:.o=.d)
 
 -include $(OBJ:.o=.d) $(TEST_OBJ:.o=.d)
 
-.PHONY: all test sanitize install clean check-workflows package bench bench-runtime bench-retrieval
+.PHONY: all test sanitize install clean check-workflows package bench bench-runtime bench-cache bench-retrieval
