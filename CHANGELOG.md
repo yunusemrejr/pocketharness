@@ -45,7 +45,8 @@ provider entries, and less time spent between model and tool.
 - Fix the `kimi-coding` and `minimax` endpoints, model ids containing `@`, and
   tool loops with Gemini, whose thought signatures were lost.
 - Summarize and resend a prompt that exceeds the model's real window, keep reply
-  budgets below what the model can produce, and report refusals as such.
+  budgets below what the model can produce, and report refusals as such. Claude's
+  server-side fallbacks work when switched on through `headers` and `body`.
 - Name misspelled config keys instead of ignoring them.
 
 **Sandbox**
@@ -65,7 +66,8 @@ provider entries, and less time spent between model and tool.
   processing a stream of 12,000 events 75% less.
 - Load the model catalog once instead of once per role, and wait for the disk
   only where a conversation is at stake. A tool round in a conversation growing
-  to 2.4 MB costs pocket 21 ms instead of 71 (medians, instant local model).
+  to 2.4 MB costs pocket 21 ms instead of 71 (medians, instant local model,
+  [measurements](docs/runtime-efficiency.md)).
 
 **Earlier in this cycle**
 

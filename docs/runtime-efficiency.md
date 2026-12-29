@@ -100,3 +100,33 @@ python3 tests/media_integration.py ./pocket --out build/media-verification
 
 The browser/media checks exercise rendered pixels, local footage seeking,
 required-asset failures, layout findings and H.264/AAC export and decoding.
+
+## Requests, streams and disk writes (December 2026)
+
+Baseline `b4824a7`; GCC 13.3, `-O2`, x86-64, four cores. Medians.
+
+| What pocket spends on | Before | After |
+| --- | ---: | ---: |
+| Writing 1 MiB of source text as JSON | 3.5 ms | 1.2 ms |
+| Reading it back | 1.7 ms | 1.2 ms |
+| One request of 1.9 MB, text only | 26.5 ms | 15.9 ms |
+| One request of 7.5 MB, with four images | 72.7 ms | 41.6 ms |
+| One reply streamed as 12,000 reasoning deltas | 95.1 ms | 23.6 ms |
+| One tool round in a short conversation | 12.9 ms | 11.4 ms |
+| One tool round while a conversation grows to 2.4 MB | 70.9 ms | 20.9 ms |
+
+The first two are the `wire_json` fixture of `make bench-runtime`. The others ran
+the whole path, curl included, against a server on the same machine that answers
+at once. They show what pocket adds to the time a model takes, not how fast a
+session gets.
+
+- JSON strings are escaped and parsed in runs between special characters.
+- A stream is read as it arrives and not kept; before, all of it was copied
+  into a buffer that was only needed when the reply was not a stream after all.
+- curl no longer sends `Expect: 100-continue`. Servers that ignore it cost a full
+  second on every request over 1 MiB.
+- One tool round used to wait for the disk nine times, now four or five times
+  (counted with strace: 8.8 and 4.5 on average). The conversation itself is still
+  flushed before and after every tool call. Session metadata is only written when
+  it changed, learned statistics without a flush.
+- The model catalog is parsed once at startup, not once per role.
