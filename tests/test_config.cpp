@@ -380,10 +380,10 @@ TEST(config_Provider_Entry_Can_Adjust_A_Builtin) {
     };
     // One setting costs one line; endpoint and key stay the built-in ones.
     auto cfg = load(R"({"providers":{"anthropic":{"cache_ttl":"1h","timeout":900,"max_tokens":32000}},
-        "models":{"opus":{"provider":"anthropic","model":"claude-opus-5-6"},
+        "models":{"opus":{"provider":"anthropic","model":"claude-sonnet-5-6"},
                   "short":{"provider":"anthropic","model":"claude-haiku-5-5","max_tokens":2000}}})");
     CHECK(cfg.ok);
-    auto m = resolveModel(cfg.value, "anthropic:claude-opus-5-6");
+    auto m = resolveModel(cfg.value, "anthropic:claude-sonnet-5-6");
     CHECK(m.ok && m.value.provider.baseUrl == "https://api.anthropic.com/v1" && m.value.provider.keyEnv == "ANTHROPIC_API_KEY");
     CHECK(m.value.provider.timeoutSec == 900 && m.value.options.cacheTtl == "1h" && m.value.options.maxTokens == 32000);
     CHECK(resolveModel(cfg.value, "opus").value.options.cacheTtl == "1h");

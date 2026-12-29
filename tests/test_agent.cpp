@@ -4363,7 +4363,7 @@ TEST(agent_Bound_Reasoning_Is_Dropped_When_History_Changes) {
     // Newer Claude models tie their thinking to the exact conversation; an
     // edited one would be refused. Older ones and other vendors keep theirs.
     for (const auto& [spec, bound] : std::vector<std::pair<std::string, bool>>{
-             {"anthropic:claude-opus-5-6", true}, {"anthropic:claude-opus-4-6", false}, {"glm", false}}) {
+             {"anthropic:claude-sonnet-5-6", true}, {"anthropic:claude-opus-4-6", false}, {"glm", false}}) {
         auto id = sessionCreate();
         CHECK(id.ok);
         AgentOpts opts;

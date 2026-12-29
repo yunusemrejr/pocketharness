@@ -250,7 +250,7 @@ TEST(provider_Anthropic_Server_Side_Fallback) {
              R"({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"First "}})",
              R"({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"bash","input":{}}})",
              R"({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"half"}})",
-             R"({"type":"content_block_start","index":3,"content_block":{"type":"fallback","from":{"model":"claude-opus-5-6"},"to":{"model":"claude-opus-4-8"}}})",
+             R"({"type":"content_block_start","index":3,"content_block":{"type":"fallback","from":{"model":"claude-sonnet-5-6"},"to":{"model":"claude-opus-4-8"}}})",
              R"({"type":"content_block_start","index":4,"content_block":{"type":"thinking","thinking":"","signature":"new"}})",
              R"({"type":"content_block_start","index":5,"content_block":{"type":"text","text":"second"}})",
              R"({"type":"content_block_start","index":6,"content_block":{"type":"tool_use","id":"t2","name":"read","input":{"path":"a"}}})",
@@ -388,7 +388,7 @@ TEST(provider_Claude_Traits_From_Model_Ids) {
              Case{"claude-fable-5", true, true, true, false, false},
              Case{"claude-fable-5-1", true, true, true, false, true},
              Case{"claude-haiku-5-5", true, true, true, true, true},
-             Case{"claude-opus-5-6", true, true, true, false, true},
+             Case{"claude-sonnet-5-6", true, true, true, false, true},
              Case{"~anthropic/claude-opus-latest", true, true, true, false, true}}) {
         const auto t = claudeTraits(c.id);
         if (!t.claude || t.effort != c.effort || t.xhigh != c.xhigh || t.thinksUnasked != c.unasked ||
@@ -412,7 +412,7 @@ TEST(provider_Claude_Thinking_Follows_The_Model_Generation) {
     b = buildAnthropicBody(req);
     CHECK(b.at("thinking").at("type").asStr() == "adaptive" && !b.at("thinking").has("budget_tokens"));
     CHECK(b.at("output_config").at("effort").asStr() == "high" && !b.at("thinking").has("display"));
-    req.model = claude("claude-opus-5-6");
+    req.model = claude("claude-sonnet-5-6");
     b = buildAnthropicBody(req);
     CHECK(b.at("output_config").at("effort").asStr() == "xhigh");
     // These stream empty thinking unless a summary is asked for.
@@ -432,7 +432,7 @@ TEST(provider_Claude_Thinking_Follows_The_Model_Generation) {
     req.thinking = "low";
     CHECK(buildAnthropicBody(req).at("thinking").at("type").asStr() == "enabled");
     // An explicit setting beats the model id.
-    req.model = claude("claude-opus-5-6");
+    req.model = claude("claude-sonnet-5-6");
     req.model.options.reasoning = "budget";
     CHECK(buildAnthropicBody(req).at("thinking").at("type").asStr() == "enabled");
     return "";
@@ -444,7 +444,7 @@ TEST(provider_Cache_Marks_Move_Without_Rewriting_The_Prefix) {
     for (const char* wire : {"anthropic", "openrouter"}) {
         const bool anthropic = std::string(wire) == "anthropic";
         ChatRequest req;
-        req.model = anthropic ? claude("claude-opus-5-6") : claude("anthropic/claude-opus-5.6", "openrouter");
+        req.model = anthropic ? claude("claude-sonnet-5-6") : claude("anthropic/claude-sonnet-5.6", "openrouter");
         req.system = "stable system";
         req.tools = {{"read", "reads", R"({"type":"object"})"}, {"bash", "runs", R"({"type":"object"})"}};
         req.thinking = "medium";
@@ -482,7 +482,7 @@ TEST(provider_Cache_Marks_Only_Where_They_Are_Understood) {
         req.model = m;
         return countMarks(m.provider.protocol == "anthropic" ? buildAnthropicBody(req) : buildOpenAiBody(req, true));
     };
-    CHECK(marks(claude("claude-opus-5-6")) == 2 && marks(claude("MiniMax-M2.7", "minimax")) == 2);
+    CHECK(marks(claude("claude-sonnet-5-6")) == 2 && marks(claude("MiniMax-M2.7", "minimax")) == 2);
     CHECK(marks(claude("anthropic/claude-sonnet-5", "openrouter")) == 2 && marks(claude("qwen/qwen4-coder", "openrouter")) == 2);
     // Automatic caching everywhere else; a strict server may reject the field.
     CHECK(marks(claude("z-ai/glm-5.3", "openrouter")) == 0 && marks(claude("gpt-6", "openai")) == 0 && marks(mkModel()) == 0);
@@ -490,14 +490,14 @@ TEST(provider_Cache_Marks_Only_Where_They_Are_Understood) {
     ResolvedModel gateway = mkModel();
     gateway.options.explicitCache = true;
     CHECK(marks(gateway) == 2);
-    ResolvedModel uncached = claude("claude-opus-5-6");
+    ResolvedModel uncached = claude("claude-sonnet-5-6");
     uncached.options.promptCache = false;
     CHECK(marks(uncached) == 0);
     // Writing a cache entry costs extra: not for a prefix nobody asks for again.
     req.reusePrefix = false;
-    CHECK(marks(claude("claude-opus-5-6")) == 0);
+    CHECK(marks(claude("claude-sonnet-5-6")) == 0);
     req.reusePrefix = true;
-    ResolvedModel hour = claude("claude-opus-5-6");
+    ResolvedModel hour = claude("claude-sonnet-5-6");
     hour.options.cacheTtl = "1h";
     req.model = hour;
     const auto b = buildAnthropicBody(req);

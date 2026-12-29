@@ -657,7 +657,7 @@ the entry stands alone. Nothing about an endpoint needs code:
       "reasoning": "effort", "stream_usage": true
     },
     "claude": {
-      "provider": "gateway", "model": "claude-opus-5-6",
+      "provider": "gateway", "model": "claude-sonnet-5-6",
       "max_tokens": 32000, "body": { "metadata": { "user_id": "pocket" } }
     }
   }

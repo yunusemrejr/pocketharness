@@ -257,7 +257,7 @@ TEST(transport_Rejected_Reasoning_Is_Dropped_Not_Blamed_On_The_Model) {
     std::string dir = makeTempDir("pocket-http-replay");
     HomeGuard hg(dir);
     CHECK(ensureDir(stateDir(), 0700).ok);
-    const std::string ok = "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":5}}}\n\n"
+    const std::string ok = "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-5-6\",\"usage\":{\"input_tokens\":5}}}\n\n"
                            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
                            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"fine\"}}\n\n"
                            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n"
@@ -266,16 +266,16 @@ TEST(transport_Rejected_Reasoning_Is_Dropped_Not_Blamed_On_The_Model) {
                         http(ok), http(ok)});
     auto req = requestFor(server);
     req.model.provider.protocol = "anthropic";
-    req.model.model = "claude-opus-5-6";
+    req.model.model = "claude-sonnet-5-6";
     req.thinking = "medium";
     ChatMessage earlier{"assistant", "earlier answer", {}, ""};
-    earlier.replay = json::Object{{"model", "fixture:claude-opus-5-6"},
+    earlier.replay = json::Object{{"model", "fixture:claude-sonnet-5-6"},
                                   {"thinking", json::Array{json::Object{{"type", "thinking"}, {"thinking", ""}, {"signature", "bound"}}}}};
     req.messages = {{"user", "q", {}, ""}, earlier, {"user", "next", {}, ""}};
     auto r = chatRequest(req, {});
     if (!r.ok) return r.error;
     CHECK(r.value.text == "fine" && r.value.replayDropped);
-    CHECK(brainQuirks("fixture:claude-opus-5-6").empty());  // nothing learned: the model is fine
+    CHECK(brainQuirks("fixture:claude-sonnet-5-6").empty());  // nothing learned: the model is fine
     req.messages.erase(req.messages.begin() + 1);
     req.messages.erase(req.messages.begin());
     r = chatRequest(req, {});
@@ -292,7 +292,7 @@ TEST(transport_Rejected_Reasoning_Is_Dropped_Not_Blamed_On_The_Model) {
 TEST(transport_Refusals_Name_The_Reason) {
     std::string dir = makeTempDir("pocket-http-refusal");
     HomeGuard hg(dir);
-    LocalServer server({http(R"({"type":"message","model":"claude-opus-5-6","content":[],"stop_reason":"refusal",
+    LocalServer server({http(R"({"type":"message","model":"claude-sonnet-5-6","content":[],"stop_reason":"refusal",
         "stop_details":{"type":"refusal","category":"cyber","explanation":"declined by a safety classifier"},"usage":{"input_tokens":9,"output_tokens":0}})"),
         http("data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n")});
     auto req = requestFor(server);
