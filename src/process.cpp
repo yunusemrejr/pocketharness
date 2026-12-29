@@ -122,7 +122,10 @@ struct Watch {
     std::vector<std::string> paths;
     uint64_t reserve = 0;
     bool started = false;
-} g_watch;
+};
+// Never destroyed: the watchdog thread is detached, so it can still be reading
+// this while the process runs its static destructors.
+Watch& g_watch = *new Watch;
 
 void watchdogLoop() {
     std::vector<std::deque<std::pair<int64_t, int64_t>>> hist;  // per path: (ms, avail)
