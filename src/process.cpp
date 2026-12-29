@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <pthread.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
 #include <sys/prctl.h>
@@ -262,6 +263,27 @@ std::string whichExe(const std::string& name, const std::string& workdir,
     return "";  // never fall back to an executable in an unsearched working directory
 }
 
+StdinFeed::StdinFeed() : event_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
+StdinFeed::~StdinFeed() { if (event_ >= 0) ::close(event_); }
+void StdinFeed::wake() {
+    const uint64_t one = 1;
+    if (event_ >= 0) (void)!write(event_, &one, sizeof one);
+}
+void StdinFeed::add(std::string_view data) {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!closed_) data_.append(data);
+    }
+    wake();
+}
+void StdinFeed::close() {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        closed_ = true;
+    }
+    wake();
+}
+
 SpawnResult spawn(const SpawnOpts& opts) {
     SpawnResult r;
     if (opts.cancel && opts.cancel->load()) { r.cancelled = true; return r; }
@@ -356,9 +378,11 @@ SpawnResult spawn(const SpawnOpts& opts) {
     pthread_sigmask(SIG_BLOCK, &pipeSet, &oldMask);
     sigpending(&pending);
 
+    std::string fed;  // taken from the feed, not yet written in full
+    const std::string& input = opts.feed ? fed : opts.stdinData;
     size_t inOff = 0;
     size_t seen[2] = {0, 0};  // stdout/stderr bytes accepted so far
-    bool inOpen = true;
+    bool inOpen = true, inLast = !opts.feed;  // inLast: end of input follows `input`
     int64_t start = nowMs();
     int64_t terminateAt = -1;
     bool killed = false;
@@ -430,22 +454,38 @@ SpawnResult spawn(const SpawnOpts& opts) {
             kill(-pid, SIGKILL);  // bounded grace, including a reaped leader's descendants
             if (!reaped) kill(pid, SIGKILL);
         }
-        struct pollfd fds[4];
+        if (opts.feed && inOpen) {
+            std::lock_guard<std::mutex> lock(opts.feed->mu_);
+            if (inOff == fed.size()) { fed.clear(); inOff = 0; }
+            fed += opts.feed->data_;
+            opts.feed->data_.clear();
+            inLast = opts.feed->closed_;
+        }
+        struct pollfd fds[5];
         fds[0].fd = pout[0];
         fds[0].events = POLLIN;
         fds[1].fd = perr[0];
         fds[1].events = POLLIN;
-        fds[2].fd = inOpen ? pin[1] : -1;
+        fds[2].fd = inOpen && (inOff < input.size() || inLast) ? pin[1] : -1;
         fds[2].events = POLLOUT;
         fds[3].fd = reaped ? -1 : exitFd;
         fds[3].events = POLLIN;
-        int pr = poll(fds, 4, 50);
+        fds[4].fd = opts.feed ? opts.feed->event_ : -1;
+        fds[4].events = POLLIN;
+        // A fed child can live for hours. Its feed, its pipes and its exit all
+        // wake this loop, so it need not poll 20 times a second for nothing.
+        const bool quiet = opts.feed && fds[3].fd >= 0 && fds[4].fd >= 0 && terminateAt < 0 &&
+                           opts.timeoutMs <= 0 && diskStart < 0;
+        int pr = poll(fds, 5, quiet ? 5000 : 50);
         if (pr < 0) continue;  // revents is only defined once poll succeeds
+        if (fds[4].revents & POLLIN) {
+            uint64_t count;
+            (void)!read(fds[4].fd, &count, sizeof count);
+        }
         // stdin feed
         if (inOpen && (fds[2].revents & (POLLOUT | POLLERR | POLLHUP))) {
-            if (inOff < opts.stdinData.size()) {
-                ssize_t n = write(pin[1], opts.stdinData.data() + inOff,
-                                  opts.stdinData.size() - inOff);
+            if (inOff < input.size()) {
+                ssize_t n = write(pin[1], input.data() + inOff, input.size() - inOff);
                 if (n > 0) {
                     inOff += (size_t)n;
                 } else if (n < 0 && errno != EAGAIN && errno != EINTR) {

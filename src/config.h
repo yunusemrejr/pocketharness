@@ -80,6 +80,23 @@ struct ModelCfg {
     ModelOptions options{};
 };
 
+// One entry of "mcpServers": a program to start, or an endpoint to call.
+struct McpServer {
+    std::string name;
+    std::string description;           // tells the model what the server is for
+    std::string command;               // program name or absolute path
+    std::vector<std::string> args;
+    NamedValues env;                   // values may hold ${ENV_VAR} references
+    std::string cwd;                   // "" = its private home, "." = the workspace
+    std::string url;
+    NamedValues headers;               // like env
+    std::vector<std::string> tools;    // glob patterns of the tools offered; empty = all
+    std::vector<std::string> autoApprove;  // same, for destructive tools that need no question
+    std::vector<std::string> allowRead, allowWrite;  // beyond what every tool process gets
+    bool network = true;
+    long timeoutSec = 120;             // per request
+};
+
 struct Config {
     std::string defaultModel;  // model spec, e.g. "orcarouter:glm-5.3-flash"
     std::string thinking = "adaptive";  // per-round level, see Agent::effectiveThinking
@@ -99,6 +116,7 @@ struct Config {
     std::vector<std::string> allowRead;
     std::vector<std::string> allowWrite;
     std::vector<std::string> exposeEnv;
+    std::vector<McpServer> mcpServers;  // by name; user config only
     // Model roles: main (default), fast (summaries, judging), fallback (on
     // provider failure), review (the overseer council). Values are specs.
     std::map<std::string, std::string> roles;
@@ -153,8 +171,11 @@ bool isOpenAi(const ProviderCfg& p);  // OpenAI's own API, not merely its protoc
 // True when url's host is `domain` or below it.
 bool urlHostIs(const std::string& url, std::string_view domain);
 // Replace ${NAME} with environment values. Err names the missing variable; a
-// value never appears in an error.
-Result<std::string> expandEnvRefs(const std::string& value);
+// value never appears in an error. `used` collects what was put in, by name.
+Result<std::string> expandEnvRefs(const std::string& value, NamedValues* used = nullptr);
+// True for a setting that by its name holds a credential. Switches, numbers
+// and paths do not, whatever they are called (MAX_TOKENS, TOKEN_FILE).
+bool holdsCredential(const std::string& name, const std::string& value);
 
 // True for plain-http loopback URLs (local daemons: LM Studio, Ollama,
 // llama.cpp). Loopback providers need no API key: nothing secret crosses

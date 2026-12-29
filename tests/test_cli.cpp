@@ -418,3 +418,45 @@ TEST(cli_Workflow_Inspection_Is_Offline_And_Does_Not_Create_A_Session) {
     rmRf(home);
     return "";
 }
+
+TEST(cli_Mcp_Lists_Configured_Servers_Without_A_Session) {
+    std::string home = makeTempDir("pocket-mcp-cli");
+    CHECK(!home.empty());
+    HomeGuard isolated(home);
+    CHECK(ensureDir(home + "/workspace", 0700).ok && ensureDir(home + "/.config/pocketharness", 0700).ok);
+    SpawnOpts opts;
+    opts.exe = "./pocket";
+    opts.timeoutMs = 15000;
+    auto run = [&](std::vector<std::string> args) {
+        opts.argv = {"./pocket", "--allow-root", home + "/workspace"};
+        opts.argv.insert(opts.argv.end(), args.begin(), args.end());
+        return spawn(opts);
+    };
+    auto none = run({"--mcp"});
+    CHECK(none.exitCode == 0 && none.out.find("no MCP servers configured") != std::string::npos);
+
+    CHECK(atomicWriteFile(home + "/server.sh", R"sh(
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%,*}
+  case $line in
+    *server/discover*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"supportedVersions":["2026-07-28"]}}';;
+    *tools/list*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"tools":[{"name":"ping","description":"Says \u001b[31mpong.","inputSchema":{"type":"object"}}]}}';;
+  esac
+done
+)sh", 0644).ok);
+    CHECK(atomicWriteFile(userConfigPath(), "{\"mcpServers\":{\"good\":{\"command\":\"bash\",\"args\":[\"" + home +
+                          "/server.sh\"]},\"gone\":{\"command\":\"no-such-program-here\"}}}", 0600).ok);
+    auto one = run({"--mcp", "good"});
+    CHECK_EQ(one.exitCode, 0);
+    CHECK(one.out.find("good: 1 tool.") != std::string::npos && one.out.find("- ping(): Says ") != std::string::npos);
+    CHECK(one.out.find('\x1b') == std::string::npos);  // a server cannot drive the terminal
+    auto all = run({"--mcp"});
+    CHECK_EQ(all.exitCode, 1);
+    CHECK(all.out.find("- ping()") != std::string::npos);
+    CHECK(all.err.find("command not found: no-such-program-here") != std::string::npos);
+    auto typo = run({"--mcp", "goood"});
+    CHECK(typo.exitCode == 1 && typo.err.find("did you mean \"good\"?") != std::string::npos);
+    CHECK(!std::filesystem::exists(sessionDir()));
+    rmRf(home);
+    return "";
+}

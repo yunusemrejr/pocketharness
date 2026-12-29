@@ -685,16 +685,8 @@ Result<CodexAuth> codexAuth() {
     auto jwtExp = [](const std::string& jwt) -> long {
         size_t a = jwt.find('.'), b = jwt.find('.', a + 1);
         if (a == std::string::npos || b == std::string::npos) return 0;
-        std::string p = jwt.substr(a + 1, b - a - 1), raw;
-        uint32_t val = 0;
-        int bits = -8;
-        for (char c : p) {
-            int d = isupper((unsigned char)c) ? c - 'A' : islower((unsigned char)c) ? c - 'a' + 26
-                  : isdigit((unsigned char)c) ? c - '0' + 52 : c == '-' ? 62 : c == '_' ? 63 : -1;
-            if (d < 0) break;
-            val = (val << 6) + d, bits += 6;
-            if (bits >= 0) raw += (char)((val >> bits) & 0xff), bits -= 8;
-        }
+        std::string raw;
+        if (!base64Decode(std::string_view(jwt).substr(a + 1, b - a - 1), raw)) return 0;
         auto v = json::parse(raw);
         return v.ok ? v.value.at("exp").asInt(0) : 0;
     };

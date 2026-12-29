@@ -17,6 +17,7 @@
 #include "brain.h"
 #include "kit.h"
 #include "kit_lint.h"
+#include "mcp.h"
 #include "oversee.h"
 #include "process.h"
 #include "skills.h"
@@ -718,16 +719,18 @@ ToolResult runTool(ToolEnv& env, const std::string& name, const std::string& arg
     static const auto schemas = [] {
         std::map<std::string, json::Value> out;
         for (const auto& def : nativeToolDefs()) out[def.name] = json::parse(def.paramsJson).value;
+        out["mcp"] = json::parse(kMcpParams).value;
         return out;
     }();
     auto schema = schemas.find(name);
-    if (schema == schemas.end()) return {false, "unknown tool: " + name};
+    if (schema == schemas.end() || (name == "mcp" && !env.mcp)) return {false, "unknown tool: " + name};
     // Lenient intake: common aliases map to schema names, unknown or null keys
     // are dropped, numeric strings coerce, and an out-of-range optional integer
     // falls back to its default. Only a wrong required value is fatal.
     static const std::map<std::string, std::string> aliases = {
         {"file_path", "path"}, {"filePath", "path"}, {"file", "path"}, {"cmd", "command"},
-        {"old_string", "old_text"}, {"new_string", "new_text"}, {"timeout_sec", "timeout"}};
+        {"old_string", "old_text"}, {"new_string", "new_text"}, {"timeout_sec", "timeout"},
+        {"arguments", "args"}, {"server_name", "server"}, {"tool_name", "tool"}};
     json::Object clean;
     for (auto& [rawKey, raw] : args.asObj()) {
         auto alias = aliases.find(rawKey);
@@ -740,7 +743,7 @@ ToolResult runTool(ToolEnv& env, const std::string& name, const std::string& arg
             if (!s.empty() && s.size() < 10 && s.find_first_not_of("0123456789") == std::string::npos)
                 value = json::Value((long)std::stol(s));
         }
-        if (type == "string" && value.isNum()) value = json::stringify(value);
+        if (type == "string" && (value.isNum() || (key == "args" && value.isObj()))) value = json::stringify(value);
         bool valid = type == "string" ? value.isStr() : type == "array" ? value.isArr() :
                      type == "integer" && value.isNum() && value.asNum() == std::floor(value.asNum()) &&
                      value.asNum() >= 1 && value.asNum() <= 1000000000;
@@ -782,6 +785,7 @@ ToolResult runTool(ToolEnv& env, const std::string& name, const std::string& arg
     else if (name == "edit") done = toolEdit(env, args);
     else if (name == "bash") done = toolBash(env, args);
     else if (name == "skill") done = toolSkill(env, args);
+    else if (name == "mcp") done = env.mcp->run(env, args);
     else {
         dispatched = false;
         done.output = "unknown tool: " + name;

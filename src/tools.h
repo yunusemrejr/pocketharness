@@ -1,10 +1,13 @@
 // PocketHarness - the five native model tools: read/write/edit/bash/skill.
 // There must be no sixth tool without an entry in the README justifying
-// why Linux itself could not supply it.
+// why Linux itself could not supply it. `mcp` has one, and exists only while
+// the user configures servers for it.
 #pragma once
 
 #include <atomic>
 #include <functional>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -28,6 +31,8 @@ struct ChildUsage {
     long count = 0;
     bool estimated = false, seen = false, incomplete = false;
 };
+
+class McpHub;  // mcp.h
 
 struct ToolEnv {
     const Authority* auth = nullptr;
@@ -59,6 +64,7 @@ struct ToolEnv {
     bool videoNagged = false;                 // the first kit video render was already stopped once
     std::vector<std::string> loadedSkills;    // successfully loaded this session; suppress duplicate hints
     double sideCost = 0;                      // USD spent by tool-side judges (agent collects)
+    std::shared_ptr<McpHub> mcp;              // null without configured MCP servers
     std::vector<ChatImage> viewImages;        // images `read` this batch (agent attaches them)
     std::map<std::string, ChildUsage> childUsage;
 };

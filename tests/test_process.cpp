@@ -5,6 +5,11 @@
 #include <poll.h>
 #include <sys/wait.h>
 
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
+
 #include "../src/process.h"
 
 using namespace pocket;
@@ -356,5 +361,95 @@ TEST(process_Stops_Once_The_Observer_Has_Enough) {
     SpawnResult r = spawn(o);
     CHECK(r.stopped && !r.timedOut && !r.cancelled && nowMs() - t0 < 5000);
     CHECK_EQ(r.out, std::string("answer\n"));
+    return "";
+}
+
+// Talks to a child while it runs, the way an MCP server is used.
+namespace {
+struct Dialogue {
+    StdinFeed feed;
+    std::atomic<bool> cancel{false};
+    std::mutex mu;
+    std::string heard;
+    SpawnResult result;
+    std::thread runner;
+    Dialogue(const std::string& script, long timeoutMs = 10000) {
+        SpawnOpts o;
+        o.exe = "/bin/sh";
+        o.argv = {"sh", "-c", script};
+        o.timeoutMs = timeoutMs;
+        o.outLimit = SIZE_MAX;
+        o.keepLimit = 0;
+        o.feed = &feed;
+        o.cancel = &cancel;
+        o.onChunk = [this](std::string_view chunk, bool) { std::lock_guard<std::mutex> lock(mu); heard += chunk; };
+        runner = std::thread([this, o] { result = spawn(o); });
+    }
+    ~Dialogue() { if (runner.joinable()) { cancel = true; feed.wake(); runner.join(); } }
+    std::string text() { std::lock_guard<std::mutex> lock(mu); return heard; }
+    bool hears(const std::string& what, int ms = 3000) {
+        for (int waited = 0; waited < ms; waited += 5) {
+            if (text().find(what) != std::string::npos) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return false;
+    }
+};
+}  // namespace
+
+TEST(process_Feed_Carries_A_Conversation) {
+    Dialogue d("while read -r line; do echo \"got $line\"; done; echo bye");
+    d.feed.add("one\n");
+    CHECK(d.hears("got one\n"));
+    const auto start = std::chrono::steady_clock::now();
+    std::string expected = "got one\n";
+    for (int i = 0; i < 10; ++i) {
+        const std::string n = std::to_string(i);
+        d.feed.add(n + "\n");
+        CHECK(d.hears("got " + n + "\n"));
+        expected += "got " + n + "\n";
+    }
+    // Woken each time. Looking 20 times a second would take half a second.
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(300));
+    d.feed.add("three\nfo");
+    d.feed.add("ur\n");
+    d.feed.close();
+    d.feed.add("after the end\n");
+    d.runner.join();
+    CHECK(d.result.ok && d.result.exitCode == 0);
+    CHECK_EQ(d.text(), expected + "got three\ngot four\nbye\n");
+    return "";
+}
+
+TEST(process_Feed_Delivers_More_Than_A_Pipe_Holds) {
+    Dialogue d("sleep 0.2; wc -c");
+    const std::string block(700000, 'x');
+    for (int i = 0; i < 5; ++i) d.feed.add(block);
+    d.feed.close();
+    d.runner.join();
+    CHECK(d.result.exitCode == 0 && d.text().find("3500000") != std::string::npos);
+    return "";
+}
+
+TEST(process_Feed_Survives_A_Child_That_Does_Not_Read) {
+    Dialogue d("exec 0<&-; echo closed; sleep 0.3; exit 5");
+    CHECK(d.hears("closed"));
+    d.feed.add(std::string(200000, 'x'));
+    d.runner.join();
+    CHECK(d.result.ok && d.result.exitCode == 5);
+    d.feed.add("too late");  // harmless after the child is gone
+    d.feed.close();
+    return "";
+}
+
+TEST(process_Feed_Wakes_Up_For_A_Cancellation) {
+    Dialogue d("echo ready; exec cat");
+    CHECK(d.hears("ready"));
+    const auto start = std::chrono::steady_clock::now();
+    d.cancel = true;
+    d.feed.wake();
+    d.runner.join();
+    CHECK(d.result.cancelled);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(500));
     return "";
 }

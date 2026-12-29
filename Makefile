@@ -8,7 +8,7 @@ LDFLAGS ?=
 LDLIBS ?= -lpthread
 
 SRC := src/common.cpp src/json.cpp src/config.cpp src/session.cpp src/skills.cpp \
-       src/sandbox.cpp src/process.cpp src/provider.cpp src/tools.cpp src/agent.cpp \
+       src/sandbox.cpp src/process.cpp src/provider.cpp src/tools.cpp src/mcp.cpp src/agent.cpp \
        src/brain.cpp src/catalog.cpp src/kit.cpp src/kit_audio.cpp src/kit_studio.cpp src/kit_media.cpp src/kit_video.cpp src/kit_ops.cpp src/kit_lint.cpp src/oversee.cpp src/wisdom.cpp \
        src/tui.cpp src/main.cpp
 OBJ := $(SRC:.cpp=.o)
@@ -16,7 +16,7 @@ BIN := pocket
 
 TEST_SRC := tests/test_main.cpp tests/test_json.cpp tests/test_common.cpp tests/test_config.cpp \
             tests/test_session.cpp tests/test_skills.cpp tests/test_sandbox.cpp \
-            tests/test_provider.cpp tests/test_tools.cpp tests/test_agent.cpp \
+            tests/test_provider.cpp tests/test_tools.cpp tests/test_mcp.cpp tests/test_agent.cpp \
             tests/test_tui.cpp tests/test_process.cpp tests/test_transport.cpp tests/test_runtime.cpp \
             tests/test_brain.cpp tests/test_kit.cpp tests/test_audio.cpp tests/test_video.cpp tests/test_studio.cpp tests/test_cli.cpp tests/test_quality.cpp
 TEST_OBJ := $(TEST_SRC:.cpp=.o)

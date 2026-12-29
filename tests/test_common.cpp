@@ -24,6 +24,20 @@ TEST(common_Base64_Vectors) {
     return "";
 }
 
+TEST(common_Base64_Decodes_Every_Spelling_And_Refuses_The_Rest) {
+    std::string bin, out;
+    for (int i = 0; i < 770; ++i) bin += (char)(i * 7 % 256);
+    for (size_t n : {0, 1, 2, 3, 4, 5, 255, 770}) {
+        const std::string text = base64Encode(std::string_view(bin).substr(0, n));
+        CHECK(base64Decode(text, out) && out == bin.substr(0, n));
+        CHECK(base64Decode(text.substr(0, text.find('=')), out) && out == bin.substr(0, n));
+    }
+    CHECK(base64Decode("-_-_", out) && base64Encode(out) == "+/+/");  // URL-safe
+    CHECK(base64Decode("Zm9v\r\nYmFy\n", out) && out == "foobar");
+    for (const char* bad : {"Zm9v!", "Zm9vY", "Zg==Zg==", "Zm 9v", "Z\x80mv"}) CHECK(!base64Decode(bad, out));
+    return "";
+}
+
 TEST(common_Terminal_CSI_Punctuation_Does_Not_Eat_Text) {
     CHECK_EQ(pocket::sanitizeTerminal("a\033[2~hello\033[?25lb"), std::string("ahellob"));
     CHECK_EQ(pocket::sanitizeTerminal("a\0337b"), std::string("ab"));

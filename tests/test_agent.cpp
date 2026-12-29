@@ -10,6 +10,7 @@
 
 #include "../src/agent.h"
 #include "../src/config.h"
+#include "../src/mcp.h"
 #include "../src/session.h"
 
 using namespace pocket;
@@ -4484,5 +4485,64 @@ TEST(agent_Output_Budget_Stops_At_The_Models_Limit) {
     CHECK_EQ(script.seen[1].maxTokens, 16384L);
     CHECK_EQ(script.seen[2].maxTokens, 20000L);
     CHECK_EQ(script.seen[3].maxTokens, 20000L);
+    return "";
+}
+
+TEST(agent_Mcp_Tool_Exists_Only_With_Servers_And_Its_Images_Reach_The_Model) {
+    std::string base = makeTempDir("pocket-agent-mcp"), workspace = base + "/ws";
+    struct Cleanup { std::string path; ~Cleanup() { rmRf(path); } } cleanup{base};
+    CHECK(ensureDir(workspace, 0700).ok && ensureDir(base + "/tmp", 0700).ok);
+    HomeGuard home(base);
+    auto auth = authorityInit(workspace, {}, {}, true);
+    CHECK(auth.ok);
+    struct Close { Authority& auth; ~Close() { authorityClose(auth); } } close{auth.value};
+    CHECK(atomicWriteFile(base + "/server.sh", R"sh(
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%,*}
+  case $line in
+    *server/discover*) result='{"supportedVersions":["2026-07-28"]}';;
+    *tools/list*) result='{"tools":[{"name":"shot","inputSchema":{}}]}';;
+    *) result='{"content":[{"type":"text","text":"the page"},{"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}]}';;
+  esac
+  echo '{"jsonrpc":"2.0","id":'$id',"result":'$result'}'
+done
+)sh", 0644).ok);
+    Config config = defaultConfig();
+    ToolEnv env;
+    env.workspace = auth.value.workspace;
+    env.sessionTmp = base + "/tmp";
+    env.auth = &auth.value;
+    env.cfg = &config;
+    std::vector<ChatRequest> seen;
+    AgentOpts options;
+    options.model = resolveModel(config, "glm").value;
+    options.tools = &env;
+    options.request = [&](const ChatRequest& request, const ChatCallbacks&) {
+        seen.push_back(request);
+        ChatResponse response;
+        if (seen.size() == 2) response.calls = {{"c1", "mcp", R"({"server":"web","tool":"shot","args":"{}"})"}};
+        else response.text = "Done.";
+        return Result<ChatResponse>::Ok(response);
+    };
+    {
+        Agent plain(options);
+        CHECK(plain.runTurn("Hello").empty());
+        CHECK_EQ(seen[0].tools.size(), nativeToolDefs().size());  // nothing changes for those without servers
+    }
+    McpServer web;
+    web.name = "web";
+    web.command = "bash";
+    web.args = {base + "/server.sh"};
+    env.mcp = std::make_shared<McpHub>(std::vector<McpServer>{web});
+    Agent agent(options);
+    CHECK(agent.runTurn("Take a screenshot").empty());
+    CHECK_EQ(seen.size(), (size_t)3);
+    CHECK(seen[1].tools.size() == nativeToolDefs().size() + 1 && seen[1].tools.back().name == "mcp");
+    CHECK(seen[2].tools.back().description == seen[1].tools.back().description);
+    const auto& messages = seen[2].messages;
+    CHECK(messages[messages.size() - 2].role == "tool" && messages[messages.size() - 2].content.find("the page") != std::string::npos);
+    CHECK(messages.back().role == "user" && messages.back().images.size() == 1);
+    CHECK_EQ(messages.back().images[0].mime, std::string("image/png"));
+    CHECK(env.viewImages.empty());
     return "";
 }

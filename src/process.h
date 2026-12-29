@@ -5,12 +5,38 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common.h"
 
 namespace pocket {
+
+struct SpawnOpts;
+struct SpawnResult;
+// Run a child synchronously. Never invokes a shell.
+SpawnResult spawn(const SpawnOpts& opts);
+
+// Input for a child that is talked to while it runs. spawn() writes what is
+// added as the child reads it; every call here wakes it at once.
+class StdinFeed {
+public:
+    StdinFeed();
+    ~StdinFeed();
+    StdinFeed(const StdinFeed&) = delete;
+    StdinFeed& operator=(const StdinFeed&) = delete;
+    void add(std::string_view data);
+    void close();  // end of input; what was added before still arrives
+    void wake();   // look at the cancel flag now
+private:
+    friend SpawnResult spawn(const SpawnOpts& opts);
+    std::mutex mu_;
+    std::string data_;
+    bool closed_ = false;
+    int event_ = -1;
+};
 
 struct SpawnOpts {
     std::string exe;                       // executable path (execvp lookup if no '/')
@@ -19,6 +45,7 @@ struct SpawnOpts {
     std::vector<std::string> env;
     std::string workdir;                   // "" = inherit
     std::string stdinData;                 // fed to child stdin, then EOF
+    StdinFeed* feed = nullptr;             // instead of stdinData: input that arrives over time
     long timeoutMs = 0;                    // 0 = no timeout
     size_t outLimit = 1 << 20;             // per-stream capture cap
     bool stopOnLimit = false;             // provider streams: reject oversized responses
@@ -56,8 +83,6 @@ struct SpawnResult {
     std::string diskGuard;  // non-empty: the disk guard stopped the command (why)
 };
 
-// Run a child synchronously. Never invokes a shell.
-SpawnResult spawn(const SpawnOpts& opts);
 // Stop every process group this session spawned that is still alive (tool
 // background servers included): TERM, up to graceMs, then KILL. Uses only
 // async-signal-safe calls, so fatal-signal handlers may call it.

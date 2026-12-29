@@ -170,7 +170,7 @@ bool validProviderUrl(const std::string& u) {
 const std::vector<std::string> kTopKeys = {
     "default_model", "thinking", "providers", "models", "roles", "hooks", "review", "autonomy", "jev",
     "working_context_tokens", "tool_network", "bash_timeout", "max_rounds", "output_limit", "disk_budget_gb",
-    "disk_reserve_gb", "max_file_gb", "allow_read", "allow_write", "expose_env", "local_lm"};
+    "disk_reserve_gb", "max_file_gb", "allow_read", "allow_write", "expose_env", "local_lm", "mcpServers"};
 const std::vector<std::string> kOptionKeys = {"max_tokens", "reasoning", "token_parameter", "stream_usage",
                                               "prompt_cache", "cache_ttl", "body", "price"};
 const std::vector<std::string> kProviderKeys = {"protocol", "base_url", "key_env", "headers", "query",
@@ -178,6 +178,8 @@ const std::vector<std::string> kProviderKeys = {"protocol", "base_url", "key_env
 const std::vector<std::string> kModelKeys = {"provider", "model", "routing", "context"};
 const std::vector<std::string> kPriceKeys = {"input", "output", "cache_read", "cache_write"};
 const std::vector<std::string> kLocalLmKeys = {"server", "model", "key_file", "port", "threads", "ctx"};
+const std::vector<std::string> kMcpKeys = {"type", "command", "args", "env", "cwd", "url", "headers", "description",
+                                           "tools", "autoApprove", "allow_read", "allow_write", "network", "timeout", "disabled"};
 
 bool validHeaderName(const std::string& n) {
     return !n.empty() && n.size() <= 128 &&
@@ -186,9 +188,10 @@ bool validHeaderName(const std::string& n) {
            });
 }
 
-// {"Name": "value"} pairs for request headers and query parameters. The config
-// file is not a secret store: a credential is referenced as ${ENV_VAR}, which
-// also keeps it out of the settings staged for recursive pocket processes.
+// {"Name": "value"} pairs for request headers, query parameters and a server's
+// environment. The config file is not a secret store: a credential is
+// referenced as ${ENV_VAR}, which also keeps it out of the settings staged for
+// recursive pocket processes.
 VoidResult parseNamedValues(const json::Value& v, const std::string& who, NamedValues& dst) {
     if (!v.isObj()) return VoidResult::Err(who + " must be an object of name -> string");
     dst.clear();
@@ -203,11 +206,7 @@ VoidResult parseNamedValues(const json::Value& v, const std::string& who, NamedV
             if (end == std::string::npos || !validEnvName(text.substr(at + 2, end - at - 2)))
                 return VoidResult::Err(who + "." + name + ": ${...} must name an environment variable");
         }
-        std::string n = toLower(name);
-        std::replace(n.begin(), n.end(), '-', '_');
-        if (!text.empty() && text.find("${") == std::string::npos &&
-            (looksSecretEnv(n) || endsWith(n, "key") || endsWith(n, "auth") || n == "cookie" ||
-             n.find("authorization") != std::string::npos))
+        if (holdsCredential(name, text))
             return VoidResult::Err(who + "." + name + " looks like a credential: put it in " + userEnvPath() +
                                    " and write ${ITS_NAME} here");
         dst.emplace_back(name, text);
@@ -329,6 +328,80 @@ Result<ProviderCfg> parseProvider(const Config& cfg, const std::string& name, co
     }
     if (auto r = parseOptions(v, who, pc.defaults); !r.ok) return Result<ProviderCfg>::Err(r.error);
     return Result<ProviderCfg>::Ok(std::move(pc));
+}
+
+// The shape other MCP clients read, so the block in a server's README works as
+// it stands (credentials excepted, see parseNamedValues).
+Result<McpServer> parseMcpServer(const std::string& name, const json::Value& v) {
+    const std::string who = "mcpServers." + name;
+    auto err = [&](const std::string& text) { return Result<McpServer>::Err(who + text); };
+    // The name becomes a directory and a word in the model's instructions.
+    if (name.empty() || name.size() > 64 || name[0] == '.' ||
+        std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 33 || c == 127 || c == '/' || c == '"'; }))
+        return err(": a server name is 1..64 characters without spaces, quotes or '/', and does not start with '.'");
+    if (!v.isObj()) return err(" must be an object");
+    McpServer s;
+    s.name = name;
+    for (auto [key, dst] : {std::pair{"command", &s.command}, std::pair{"url", &s.url}, std::pair{"cwd", &s.cwd},
+                            std::pair{"description", &s.description}}) {
+        if (!v.has(key)) continue;
+        if (!v.at(key).isStr()) return err(std::string(".") + key + " must be a string");
+        *dst = trim(v.at(key).asStr());
+    }
+    for (auto [key, dst] : {std::pair{"args", &s.args}, std::pair{"tools", &s.tools}, std::pair{"autoApprove", &s.autoApprove},
+                            std::pair{"allow_read", &s.allowRead}, std::pair{"allow_write", &s.allowWrite}}) {
+        if (!v.has(key)) continue;
+        const auto& list = v.at(key);
+        if (!list.isArr() || !std::all_of(list.asArr().begin(), list.asArr().end(), [](const auto& e) { return e.isStr(); }))
+            return err(std::string(".") + key + " must be an array of strings");
+        for (const auto& e : list.asArr()) dst->push_back(e.asStr());
+    }
+    const std::string type = v.at("type").asStr();
+    if (type == "sse")
+        return err(": the old SSE transport is not supported; most servers also offer streamable HTTP, usually at /mcp "
+                   "(\"type\": \"http\")");
+    if (s.command.empty() == s.url.empty()) return err(" needs either \"command\" or \"url\"");
+    if (!s.command.empty()) {
+        // This file applies to every checkout, so a command relative to the
+        // current one could only be a program the checkout chose.
+        if (s.command.find('/') != std::string::npos && s.command[0] != '/' && !startsWith(s.command, "~/"))
+            return err(".command must be a program name or an absolute path");
+        for (const auto& arg : s.args)
+            if (arg.find("${") != std::string::npos)
+                return err(".args: ${...} is not expanded there, because every process can read a command line; "
+                           "pass the value through \"env\"");
+        if (!s.cwd.empty() && s.cwd != "." && s.cwd[0] != '/' && !startsWith(s.cwd, "~/"))
+            return err(".cwd must be \".\" (the workspace) or an absolute path");
+    } else if (s.url.find('#') != std::string::npos || s.url.find_first_of("\r\n\t \\") != std::string::npos ||
+               !validProviderUrl(s.url.substr(0, s.url.find('?')))) {
+        return err(".url must be https, or http on this machine (localhost/127./::1)");
+    } else {
+        std::string query = s.url.substr(std::min(s.url.size(), s.url.find('?'))) + "&";
+        for (size_t at = 0, end; (end = query.find('&', at + 1)) != std::string::npos; at = end) {
+            const std::string field = query.substr(at + 1, end - at - 1);
+            const size_t eq = std::min(field.size(), field.find('='));
+            if (holdsCredential(field.substr(0, eq), field.substr(std::min(field.size(), eq + 1))))
+                return err(".url carries a credential: put it in " + userEnvPath() + " and write ${ITS_NAME} here");
+        }
+    }
+    if (v.has("env")) {
+        if (auto r = parseNamedValues(v.at("env"), who + ".env", s.env); !r.ok) return Result<McpServer>::Err(r.error);
+        for (const auto& entry : s.env)
+            if (!validEnvName(entry.first)) return err(".env: invalid name \"" + entry.first + "\"");
+    }
+    if (v.has("headers"))
+        if (auto r = parseNamedValues(v.at("headers"), who + ".headers", s.headers); !r.ok)
+            return Result<McpServer>::Err(r.error);
+    if (v.has("network")) {
+        if (!v.at("network").isBool()) return err(".network must be a boolean");
+        s.network = v.at("network").asBool();
+    }
+    if (v.has("timeout")) {
+        double n = v.at("timeout").asNum(-1);
+        if (n < 1 || n > 3600 || n != std::floor(n)) return err(".timeout must be 1..3600 seconds");
+        s.timeoutSec = (long)n;
+    }
+    return Result<McpServer>::Ok(std::move(s));
 }
 
 // Parse one config JSON object into cfg. If isProject is true, security
@@ -528,6 +601,16 @@ VoidResult parseInto(Config& cfg, const json::Value& v, bool isProject,
         auto r = strList("expose_env", cfg.exposeEnv);
         if (!r.ok) return r;
     }
+    if (secKey("mcpServers")) {
+        const auto& servers = o.at("mcpServers");
+        if (!servers.isObj()) return typeErr("mcpServers", "an object of name -> server");
+        for (const auto& [name, entry] : servers.asObj()) {
+            if (entry.at("disabled").asBool()) continue;
+            auto server = parseMcpServer(name, entry);
+            if (!server.ok) return VoidResult::Err(server.error);
+            cfg.mcpServers.push_back(std::move(server.value));
+        }
+    }
     return VoidResult::Ok();
 }
 
@@ -559,6 +642,8 @@ std::vector<std::string> unknownConfigKeys(const json::Value& config) {
             scan(entry.at("price"), kPriceKeys, {}, where + "price.");
         }
     }
+    if (config.at("mcpServers").isObj())
+        for (const auto& [name, entry] : config.at("mcpServers").asObj()) scan(entry, kMcpKeys, {}, "mcpServers." + name + ".");
     return out;
 }
 
@@ -699,7 +784,20 @@ VoidResult stageChildConfig(const Config& cfg, const std::string& childHome) {
     return writeSettings("roles.json", roles);
 }
 
-Result<std::string> expandEnvRefs(const std::string& value) {
+bool holdsCredential(const std::string& name, const std::string& value) {
+    if (value.empty() || value.find("${") != std::string::npos || value[0] == '/' || value[0] == '~' ||
+        value.find_first_not_of("0123456789.") == std::string::npos || value == "true" || value == "false")
+        return false;
+    std::string n = toLower(name);
+    std::replace(n.begin(), n.end(), '-', '_');
+    for (const char* word : {"token", "secret", "passw", "credential", "authorization", "private_key", "api_key"})
+        if (n.find(word) != std::string::npos) return true;
+    for (const char* end : {"key", "auth", "_pass", "_pat", "_pwd", "passphrase", "cookie"})
+        if (endsWith(n, end)) return true;
+    return false;
+}
+
+Result<std::string> expandEnvRefs(const std::string& value, NamedValues* used) {
     std::string out;
     size_t from = 0;
     for (size_t at = value.find("${"); at != std::string::npos; at = value.find("${", from)) {
@@ -710,6 +808,7 @@ Result<std::string> expandEnvRefs(const std::string& value) {
         if (!v || !*v) return Result<std::string>::Err("export " + name + " in your shell or " + userEnvPath());
         out.append(value, from, at - from);
         out += trim(v);
+        if (used) used->emplace_back(name, trim(v));
         from = end + 1;
     }
     out.append(value, from, std::string::npos);

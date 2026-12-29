@@ -23,6 +23,7 @@
 
 #include "brain.h"
 #include "catalog.h"
+#include "mcp.h"
 #include "oversee.h"
 #include "process.h"
 #include "skills.h"
@@ -265,7 +266,7 @@ std::string gotoRc(int r, int c = 1) {
 }
 
 const char* kCommands[] = {"/models", "/model", "/goal", "/queue", "/thinking", "/compact", "/undo", "/skills",
-                            "/session", "/brain", "/catalog", "/security", "/double", "/help", "/quit", nullptr};
+                            "/session", "/brain", "/catalog", "/mcp", "/security", "/double", "/help", "/quit", nullptr};
 
 struct Editor {
     std::vector<std::string> lines{""};
@@ -2231,6 +2232,7 @@ bool runCommand(TuiOpts& opts, Agent& agent, const std::string& input) {
             "  /compact          summarize older context now\n"
             "  /reminder [text]  standing instruction every 5 min of active work; list|clear\n"
             "  /skills [query]   list or search Markdown skills\n"
+            "  /mcp [server]     MCP servers and their state, or the tools of one\n"
             "  /session          show session info and token usage\n"
             "  /security         show sandbox + authority state\n"
             "  /help             this text\n"
@@ -2486,6 +2488,15 @@ bool runCommand(TuiOpts& opts, Agent& agent, const std::string& input) {
         std::string s;
         for (const auto& m : hits) s += skillOneLine(m) + "\n";
         say(s);
+        return true;
+    }
+    if (cmd == "mcp") {
+        if (!opts.tools->mcp) say("no MCP servers configured (\"mcpServers\" in " + userConfigPath() + ")\n");
+        else if (args.empty()) say(opts.tools->mcp->status());
+        else {
+            InputGate gate(g_approval ? g_approval->in : nullptr);  // the server may have to start first
+            say(opts.tools->mcp->run(*opts.tools, json::Object{{"server", args}}).output + "\n");
+        }
         return true;
     }
     if (cmd == "session") {

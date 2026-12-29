@@ -13,11 +13,13 @@
 #include <atomic>
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 
 #include "agent.h"
 #include "brain.h"
 #include "catalog.h"
 #include "kit.h"
+#include "mcp.h"
 #include "oversee.h"
 #include "skills.h"
 #include "common.h"
@@ -59,6 +61,7 @@ void usage() {
         "  pocket --resume [id]          resume newest (or given) session\n"
         "  pocket --sessions             list sessions\n"
         "  pocket --models [query]       search the live model catalog\n"
+        "  pocket --mcp [server]         start the configured MCP servers and list their tools\n"
         "  pocket kit                    native superpowers (web, search, browser, media, code index)\n"
         "\n"
         "options:\n"
@@ -132,6 +135,66 @@ int removeTmp(const char* path, const struct stat*, int type, struct FTW*) {
     return 0;
 }
 
+// A private directory under $TMPDIR, removed with everything in it.
+struct Scratch {
+    std::string path;  // "" = could not be created
+    explicit Scratch(const std::string& name) {
+        const char* base = getenv("TMPDIR");
+        std::string dir = std::string(base && *base ? base : "/tmp") + "/" + name + "-XXXXXX";
+        if (mkdtemp(dir.data())) path = dir;
+    }
+    ~Scratch() { if (!path.empty()) nftw(path.c_str(), removeTmp, 16, FTW_DEPTH | FTW_PHYS); }
+    Scratch(const Scratch&) = delete;
+    Scratch& operator=(const Scratch&) = delete;
+};
+
+// What tool processes may read besides the workspace. Shell startup files are
+// intentionally not sourced: selected Node/Python toolchains stay usable
+// without granting access to the rest of the real HOME. passwd (rather than
+// the fake child HOME) also works for recursive Pocket.
+std::vector<std::string> toolReadRoots(const Config& cfg, const std::string& workspace) {
+    std::vector<std::string> roots = cfg.allowRead;
+    const passwd* account = getpwuid(geteuid());
+    for (const auto& runtime : discoverRuntimeRoots(getenv("PATH"), account ? account->pw_dir : homeDir(), workspace))
+        roots.push_back(runtime);
+    return roots;
+}
+
+// `pocket --mcp [SERVER]`: start servers and print what the model would read
+// about them. Checks a configuration without a model and leaves no session.
+int listMcp(const Config& cfg, const std::string& workspace, const std::string& only, bool allowNet, bool unsafe) {
+    if (cfg.mcpServers.empty()) {
+        printf("no MCP servers configured (\"mcpServers\" in %s)\n", userConfigPath().c_str());
+        return 0;
+    }
+    Scratch scratch("pocket-mcp");
+    auto auth = authorityInit(workspace, toolReadRoots(cfg, workspace), cfg.allowWrite, unsafe);
+    if (!auth.ok || scratch.path.empty()) {
+        fprintf(stderr, "pocket: %s\n", auth.ok ? "cannot create a temp dir" : auth.error.c_str());
+        return 1;
+    }
+    signal(SIGINT, cancelPrint);
+    ToolEnv env;
+    env.auth = &auth.value;
+    env.cfg = &cfg;
+    env.workspace = workspace;
+    env.sessionTmp = scratch.path;
+    env.allowNet = allowNet;
+    env.unsafe = unsafe;
+    env.cancel = &printCancel;
+    env.onEvent = [](const std::string& line) { fprintf(stderr, "%s\n", sanitizeTerminal(line).c_str()); };
+    McpHub hub(cfg.mcpServers);
+    int failed = 0;
+    for (const auto& name : only.empty() ? hub.names() : std::vector<std::string>{only}) {
+        if (printCancel) break;
+        auto listed = hub.run(env, json::Object{{"server", name}});
+        failed += !listed.ok;
+        fprintf(listed.ok ? stdout : stderr, "%s\n", sanitizeTerminal(listed.output).c_str());
+    }
+    authorityClose(auth.value);
+    return printCancel ? 130 : failed ? 1 : 0;
+}
+
 // Called before model tools can access this new private scratch directory.
 // Stream the running inode: installed binaries can be replaced while a session
 // is open, and instrumented/debug builds can be much larger than release builds.
@@ -179,8 +242,8 @@ int pocketMain(int argc, char** argv) {
     std::string modelSpec;
     std::string thinkingCli;
     std::string resumeId;
-    bool resume = false, listSessions = false, listModels = false, refreshCatalog = false;
-    std::string modelQuery, goalText, workflowTask;
+    bool resume = false, listSessions = false, listModels = false, listServers = false, refreshCatalog = false;
+    std::string modelQuery, serverName, goalText, workflowTask;
     bool workflowRequested = false;
     bool optNetwork = false, optUnsafe = false, optAllowRoot = false, optNoNetwork = false;
     bool optAllowDestructive = false;
@@ -212,6 +275,10 @@ int pocketMain(int argc, char** argv) {
         else if (a == "--models") {
             listModels = true;
             if (i + 1 < argc && !startsWithDash(argv[i + 1])) modelQuery = argv[++i];
+        }
+        else if (a == "--mcp") {
+            listServers = true;
+            if (i + 1 < argc && !startsWithDash(argv[i + 1])) serverName = argv[++i];
         }
         else if (a == "-m" || a == "--model") modelSpec = needVal("-m");
         else if (a == "-t" || a == "--thinking") thinkingCli = needVal("-t");
@@ -393,6 +460,8 @@ int pocketMain(int argc, char** argv) {
         return 0;
     }
 
+    if (listServers) return listMcp(cfg, workspace, serverName, allowNet, optUnsafe);
+
     const Config baseConfig = cfg;
     struct PendingSession {
         int fd = -1;
@@ -486,13 +555,7 @@ int pocketMain(int argc, char** argv) {
     auto coordinationReady = sessionWorkspaceDirectory(workspace);
     if (!coordinationReady.ok) { fprintf(stderr, "pocket: %s\n", coordinationReady.error.c_str()); return 1; }
     std::string coordination = coordinationReady.value;
-    std::vector<std::string> readRoots = cfg.allowRead, writeRoots = cfg.allowWrite;
-    // Shell startup files are intentionally not sourced. Keep selected Node/Python
-    // toolchains usable without granting access to the rest of the real HOME.
-    // passwd (rather than the fake child HOME) also works for recursive Pocket.
-    const passwd* account = getpwuid(geteuid());
-    for (const auto& runtime : discoverRuntimeRoots(getenv("PATH"), account ? account->pw_dir : homeDir(), workspace))
-        readRoots.push_back(runtime);
+    std::vector<std::string> readRoots = toolReadRoots(cfg, workspace), writeRoots = cfg.allowWrite;
     // Only bounded informational notices are shared; transcripts and credentials
     // stay in the private state directory outside this narrow grant.
     readRoots.push_back(coordination);
@@ -508,17 +571,12 @@ int pocketMain(int argc, char** argv) {
     // No key material is ever staged here: this dir is child-visible, so it
     // may only hold non-secret staging. Provider header files live in a
     // per-request parent-only dir under the state dir (see provStaging).
-    std::string tmpBase = getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
-    std::string tmpTpl = tmpBase + "/pocket-" + sessionId + "-XXXXXX";
-    std::vector<char> tpl(tmpTpl.begin(), tmpTpl.end());
-    tpl.push_back('\0');
-    if (!mkdtemp(tpl.data())) {
+    Scratch scratch("pocket-" + sessionId);
+    const std::string& sessionTmp = scratch.path;
+    if (sessionTmp.empty()) {
         fprintf(stderr, "pocket: cannot create session temp dir\n");
         return 1;
     }
-    chmod(tpl.data(), 0700);
-    std::string sessionTmp = tpl.data();
-    struct Scratch { std::string path; ~Scratch() { nftw(path.c_str(), removeTmp, 16, FTW_DEPTH | FTW_PHYS); } } scratch{sessionTmp};
     std::string sandboxHome = sessionTmp + "/home";
     ensureDir(sandboxHome, 0700);
     // All native file tools and bash share the same private scratch grant.
@@ -560,6 +618,7 @@ int pocketMain(int argc, char** argv) {
     tools.unsafe = optUnsafe;
     tools.interactive = prompt.empty();
     tools.allowDestructive = optAllowDestructive;
+    if (!cfg.mcpServers.empty()) tools.mcp = std::make_shared<McpHub>(cfg.mcpServers);
 
     // Roles resolve once; a broken role is reported and skipped, never fatal.
     auto role = [&](const std::string& name) {
@@ -822,6 +881,7 @@ int pocketMain(int argc, char** argv) {
         fprintf(stderr, "pocket: %s\n", sanitizeTerminal(usageError).c_str());
         rc = 1;
     }
+    tools.mcp.reset();  // servers are asked to quit before anything is killed
     killSessionProcesses();
     judgeShutdown();
     authorityClose(auth);

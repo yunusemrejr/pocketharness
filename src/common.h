@@ -96,8 +96,10 @@ std::string randHex(size_t bytes);
 // Basename of a path.
 std::string baseName(const std::string& path);
 
-// Standard base64 encoding (RFC 4648, with padding). Used for vision
-// image payloads; the harness never needs to decode base64.
+// Standard base64 encoding (RFC 4648, with padding).
 std::string base64Encode(std::string_view in);
+// Standard or URL-safe base64; padding and line breaks are optional. False when
+// the text holds anything else.
+bool base64Decode(std::string_view in, std::string& out);
 
 }  // namespace pocket

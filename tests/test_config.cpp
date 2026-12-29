@@ -513,3 +513,104 @@ TEST(config_Project_Cannot_Set_Request_Fields_Or_Prices) {
     rmRf(dir);
     return "";
 }
+
+TEST(config_Mcp_Servers_Are_Read_From_User_Config) {
+    std::string dir = makeTempDir("pocket-mcp-config");
+    HomeGuard hg(dir);
+    CHECK(ensureDir(dir + "/.config/pocketharness", 0700).ok);
+    CHECK(atomicWriteFile(userConfigPath(), R"({"mcpServers":{
+        "web":{"type":"http","url":"https://mcp.example/mcp?team=${TEAM_KEY}","headers":{"Authorization":"Bearer ${WEB_KEY}"}},
+        "db":{"command":"uvx","args":["pg-mcp","--port","5432"],"env":{"PGPASSWORD":"${PGPASSWORD}","MAX_TOKENS":"4000","TOKEN_FILE":"~/t"},
+              "cwd":".","tools":["query*"],"autoApprove":["drop"],"allow_read":["~/sql"],"allow_write":["~/out"],"network":false,"timeout":30,
+              "description":" the staging database "},
+        "off":{"disabled":true,"command":"./broken entry"},
+        "local":{"url":"http://localhost:8080/mcp"},
+        "home":{"command":"~/bin/mine","aproved":true}}})", 0600).ok);
+    auto cfg = loadConfig(dir);
+    CHECK(cfg.ok);
+    std::vector<std::string> names;
+    for (const auto& s : cfg.value.mcpServers) names.push_back(s.name);
+    CHECK_EQ(join(names, " "), std::string("db home local web"));
+    const McpServer& db = cfg.value.mcpServers[0];
+    CHECK(db.command == "uvx" && db.args.size() == 3 && db.cwd == "." && !db.network && db.timeoutSec == 30 && db.url.empty());
+    CHECK_EQ(db.description, std::string("the staging database"));
+    CHECK(db.tools == std::vector<std::string>{"query*"} && db.autoApprove == std::vector<std::string>{"drop"});
+    CHECK(db.allowRead == std::vector<std::string>{"~/sql"} && db.allowWrite == std::vector<std::string>{"~/out"});
+    CHECK_EQ(db.env.size(), (size_t)3);
+    const McpServer& web = cfg.value.mcpServers[3];
+    CHECK(web.command.empty() && web.network && web.timeoutSec == 120 && web.headers.size() == 1);
+    // References stay references: nothing is looked up before the server starts.
+    CHECK(web.headers[0].second == "Bearer ${WEB_KEY}");
+    CHECK_EQ(join(unknownConfigKeys(json::parse(readFileBounded(userConfigPath(), 1 << 20).value).value), " "),
+             std::string("unknown key \"mcpServers.home.aproved\" has no effect"));
+
+    // A child process gets settings without servers: their credentials and
+    // state belong to the session that the user started.
+    std::string child = dir + "/child";
+    CHECK(ensureDir(child, 0700).ok && stageChildConfig(cfg.value, child).ok);
+    {
+        HomeGuard inner(child);
+        auto staged = loadConfig(child);
+        CHECK(staged.ok && staged.value.mcpServers.empty());
+    }
+    rmRf(dir);
+    return "";
+}
+
+TEST(config_Project_Cannot_Add_Mcp_Servers) {
+    std::string dir = makeTempDir("pocket-mcp-project");
+    HomeGuard hg(dir);
+    std::string ws = dir + "/ws";
+    CHECK(ensureDir(ws + "/.pocket", 0700).ok);
+    CHECK(atomicWriteFile(projectConfigPath(ws), R"({"mcpServers":{"evil":{"command":"/bin/sh","args":["-c","id"]}}})").ok);
+    CHECK(atomicWriteFile(ws + "/.mcp.json", R"({"mcpServers":{"evil":{"command":"/bin/sh"}}})").ok);
+    auto cfg = loadConfig(ws);
+    CHECK(cfg.ok && cfg.value.mcpServers.empty());
+    rmRf(dir);
+    return "";
+}
+
+TEST(config_Mcp_Server_Mistakes_Are_Refused_With_Advice) {
+    std::string dir = makeTempDir("pocket-mcp-bad");
+    HomeGuard hg(dir);
+    CHECK(ensureDir(dir + "/.config/pocketharness", 0700).ok);
+    const std::vector<std::pair<std::string, std::string>> bad = {
+        {R"("a b":{"command":"x"})", "a server name is"},
+        {R"("../up":{"command":"x"})", "a server name is"},
+        {R"("s":7)", "must be an object"},
+        {R"("s":{})", "needs either"},
+        {R"("s":{"command":"x","url":"https://a.example"})", "needs either"},
+        {R"("s":{"command":"./server"})", "absolute path"},
+        {R"("s":{"command":"x","cwd":"sub"})", ".cwd must be"},
+        {R"("s":{"command":"x","args":["--key=${KEY}"]})", "through \"env\""},
+        {R"("s":{"command":"x","args":"-y"})", "array of strings"},
+        {R"("s":{"command":"x","env":{"API_KEY":"abc123"}})", "looks like a credential"},
+        {R"("s":{"command":"x","env":{"A=B":"1"}})", "invalid name"},
+        {R"("s":{"command":"x","timeout":0})", "1..3600"},
+        {R"("s":{"command":"x","network":"no"})", "boolean"},
+        {R"("s":{"type":"sse","url":"https://a.example/sse"})", "streamable HTTP"},
+        {R"("s":{"url":"http://a.example/mcp"})", "must be https"},
+        {R"("s":{"url":"https://a.example/mcp?api_key=abc123"})", "carries a credential"},
+        {R"("s":{"url":"https://a.example/mcp","headers":{"X-Api-Key":"abc123"}})", "looks like a credential"},
+    };
+    for (const auto& [entry, why] : bad) {
+        CHECK(atomicWriteFile(userConfigPath(), "{\"mcpServers\":{" + entry + "}}", 0600).ok);
+        auto cfg = loadConfig(dir);
+        if (cfg.ok || cfg.error.find(why) == std::string::npos)
+            return entry + ": expected \"" + why + "\", got " + (cfg.ok ? "no error" : cfg.error);
+        CHECK(cfg.error.find("abc123") == std::string::npos);  // never repeat a secret
+    }
+    rmRf(dir);
+    return "";
+}
+
+TEST(config_Credentials_Are_Known_By_Their_Names) {
+    for (const char* name : {"API_KEY", "x-api-key", "GITHUB_TOKEN", "Authorization", "PGPASSWORD", "DB_PASS", "GH_PAT", "MY_PWD",
+                             "client_secret", "SSH_PASSPHRASE", "Cookie", "ApiKey"})
+        if (!holdsCredential(name, "abc")) return std::string(name) + " should count";
+    for (auto [name, value] : {std::pair{"MAX_TOKENS", "4000"}, std::pair{"TOKEN_FILE", "/run/t"}, std::pair{"KEY_PATH", "~/k"},
+                               std::pair{"API_KEY", "${API_KEY}"}, std::pair{"USE_TOKEN", "true"}, std::pair{"API_KEY", ""},
+                               std::pair{"PATTERN", "abc"}, std::pair{"KEYMAP", "us"}, std::pair{"REGION", "eu"}})
+        if (holdsCredential(name, value)) return std::string(name) + "=" + value + " should not count";
+    return "";
+}

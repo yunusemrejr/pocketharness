@@ -329,4 +329,24 @@ std::string base64Encode(std::string_view in) {
     return out;
 }
 
+bool base64Decode(std::string_view in, std::string& out) {
+    out.clear();
+    out.reserve(in.size() / 4 * 3 + 3);
+    unsigned bits = 0;
+    int have = 0;
+    bool padded = false;
+    for (unsigned char c : in) {
+        if (c == '\n' || c == '\r') continue;
+        if (c == '=') { padded = true; continue; }
+        const int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 :
+                      c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' || c == '-' ? 62 : c == '/' || c == '_' ? 63 : -1;
+        if (v < 0 || padded) return false;
+        bits = bits << 6 | (unsigned)v;
+        if ((have += 6) < 8) continue;
+        have -= 8;
+        out.push_back((char)(bits >> have & 0xff));
+    }
+    return have < 6;  // one leftover character encodes nothing
+}
+
 }  // namespace pocket

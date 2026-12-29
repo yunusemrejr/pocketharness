@@ -21,6 +21,7 @@
 #include "brain.h"
 #include "config.h"
 #include "kit_lint.h"
+#include "mcp.h"
 #include "session.h"
 #include "wisdom.h"
 
@@ -132,6 +133,7 @@ void unbindReplay(std::vector<ChatMessage>& msgs, size_t from) {
 
 Agent::Agent(AgentOpts opts) : opts_(std::move(opts)) {
     toolDefs_ = nativeToolDefs();
+    if (opts_.tools && opts_.tools->mcp) toolDefs_.push_back(opts_.tools->mcp->tool());
     ensureMeta();
 }
 
@@ -1262,6 +1264,8 @@ std::string workDigest(const std::vector<ChatMessage>& msgs, size_t from, size_t
                     d += "- " + e.at("old_text").asStr().substr(0, 800) + "\n+ " + clipMiddle(e.at("new_text").asStr(), 1000, 500) + "\n";
             } else if (tc.name == "bash")
                 d += "$ " + a.value.at("command").asStr().substr(0, 300) + "\n";
+            else if (tc.name == "mcp" && a.value.has("args"))
+                d += "MCP " + tc.argsJson.substr(0, 1000) + "\n";
             else if (tc.name == "read") reads = true;
         }
         if (m.role == "tool") {
@@ -1273,7 +1277,7 @@ std::string workDigest(const std::vector<ChatMessage>& msgs, size_t from, size_t
                 std::string first = m.content.substr(0, m.content.find('\n'));
                 d += std::string("  -> ") + (failed ? "FAILED, NOT APPLIED " : "succeeded ") + name + " " + it->second.path + ": " +
                      (failed ? m.content.substr(0, 600) : first.substr(0, 160)) + "\n";
-            } else if (name == "bash" || startsWith(m.content, "[exit:")) {
+            } else if (name == "bash" || name == "mcp" || startsWith(m.content, "[exit:")) {
                 // Native bash places its exit status before stdout/stderr. Keep
                 // the observed verification details too, not only that header.
                 std::string output = m.content;
@@ -2816,7 +2820,7 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
                 ((tc.name != "write" && tc.name != "edit") || tr.changed) &&
                 (observation.size() >= 24 || tr.changed || tc.name == "bash")) {
                 size_t fingerprint = std::hash<std::string>{}(
-                    (tc.name == "write" || tc.name == "edit" || tc.name == "bash" ? tc.argsJson : "") + observation);
+                    (tc.name == "read" || tc.name == "skill" ? "" : tc.argsJson) + observation);
                 if (std::find(goalObservations_.begin(), goalObservations_.end(), fingerprint) == goalObservations_.end()) {
                     turnMadeProgress_ = true;
                     lastProgressRound = round;
