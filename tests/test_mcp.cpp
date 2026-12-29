@@ -699,10 +699,10 @@ TEST(mcp_Http_Failures_Say_What_To_Do) {
     McpFixture f;
     CHECK(f.ok);
     {
-        LocalServer server({http("nope", 401)});
+        LocalServer server({http(R"({"error":"invalid_token","error_description":"expired"})", 401)});
         CHECK_EQ(f.use({endpoint(server.url)}), std::string());
         auto r = f.run(R"({"server":"web"})");
-        CHECK(!r.ok && has(r.output, "HTTP 401") && has(r.output, "headers.Authorization") && has(r.output, "mcp-remote"));
+        CHECK(!r.ok && has(r.output, "HTTP 401: {\"error\":\"invalid_token\"") && has(r.output, "headers.Authorization") && has(r.output, "mcp-remote"));
     }
     {
         LocalServer server({http("", 307, "Location: https://elsewhere.example/mcp\r\n"), http("", 307, "Location: https://elsewhere.example/mcp\r\n")});

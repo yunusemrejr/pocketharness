@@ -537,8 +537,9 @@ struct McpConnection {
         // Reading stops there: some servers leave the stream open.
         json::Value found;
         auto take = [&](json::Value& v) {
-            const bool answers = v.isObj() && !v.has("method") && (v.has("result") || v.has("error"));
-            if (answers && (v.at("id").asInt(-1) == id || (v.at("id").isNull() && v.has("error")))) found = std::move(v);
+            // OAuth errors look similar: {"error":"invalid_token"}.
+            const bool failed = v.at("error").isObj(), answers = v.isObj() && !v.has("method") && (v.has("result") || failed);
+            if (answers && (v.at("id").asInt(-1) == id || (v.at("id").isNull() && failed))) found = std::move(v);
             return found.isObj();
         };
         std::string carry;
@@ -572,15 +573,16 @@ struct McpConnection {
         else if (r.status >= 300 && r.status < 400)
             a.error = "HTTP " + std::to_string(r.status) + ": the endpoint moved to " + httpHeader(r.headers, "location") +
                       "; set that as its url";
-        else if (r.status == 401 || r.status == 403)
-            a.error = "HTTP " + std::to_string(r.status) + ": the server wants a valid credential. Set headers.Authorization to "
-                      "\"Bearer ${NAME}\", or for a server that only offers a browser sign-in run "
-                      "`npx -y mcp-remote URL` as its command";
         else if (r.status >= 400 || (wantAnswer && !events))
             a.error = "HTTP " + std::to_string(r.status) + (r.body.empty() ? ": no answer" : ": " + clip(trim(r.body), 400));
         else if (wantAnswer) {
             a.gone = true;
             a.error = "the server hung up without an answer";
+        }
+        if (r.status == 401 || r.status == 403) {
+            if (!startsWith(a.error, "HTTP ")) a.error = "HTTP " + std::to_string(r.status) + ": " + a.error;
+            a.error += "\nThe server wants a valid credential. Set headers.Authorization to \"Bearer ${NAME}\", or for a server "
+                       "that only offers a browser sign-in run `npx -y mcp-remote URL` as its command";
         }
         a.status = r.status;
         a.cancelled = r.cancelled;
