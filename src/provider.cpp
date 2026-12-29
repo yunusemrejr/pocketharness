@@ -69,6 +69,11 @@ bool wantsCacheMarks(const ChatRequest& req) {
            (id.find("anthropic/") != std::string::npos || startsWith(id, "qwen/"));
 }
 
+bool isThinking(const json::Value& block) {
+    const std::string& type = block.at("type").asStr();
+    return type == "thinking" || type == "redacted_thinking";
+}
+
 json::Object textBlock(const std::string& text) {
     json::Object o;
     o["type"] = "text";
@@ -93,7 +98,7 @@ void markConversationEnd(json::Array& messages, const json::Value& mark) {
         auto& blocks = content->second.asArr();
         for (auto b = blocks.rbegin(); b != blocks.rend(); ++b) {
             const std::string& type = b->at("type").asStr();
-            if (type == "thinking" || type == "redacted_thinking" || type == "image_url" ||
+            if (isThinking(*b) || type == "fallback" || type == "image_url" ||
                 (type == "text" && b->at("text").asStr().empty()))
                 continue;
             b->asObj()["cache_control"] = mark;
@@ -842,6 +847,10 @@ void AnthropicStreamAcc::feed(const json::Value& p) {
         const auto& cb = p.at("content_block");
         if (!cb.isObj()) { error = "invalid content block"; return; }
         blocks[idx].value = cb;
+        // Another model took over after a refusal (server-side fallback). What
+        // the first one thought and called up to here no longer counts.
+        if (cb.at("type").asStr() == "fallback")
+            for (long i = 0; i < idx; ++i) if (blocks[i].isTool || isThinking(blocks[i].value)) blocks[i] = {};
         if (cb.at("type").asStr() == "text") text += cb.at("text").asStr();
         if (cb.at("type").asStr() == "thinking") reasoning += cb.at("thinking").asStr();
         if (cb.at("type").asStr() == "tool_use") {
@@ -893,8 +902,7 @@ ChatResponse AnthropicStreamAcc::finish() {
     r.stopDetail = stopDetail;
     json::Array thinking;
     for (auto& b : blocks) {
-        if (b.value.at("type").asStr() == "thinking" || b.value.at("type").asStr() == "redacted_thinking")
-            thinking.push_back(b.value);
+        if (isThinking(b.value) || b.value.at("type").asStr() == "fallback") thinking.push_back(b.value);
         if (!b.isTool) continue;
         ToolCall tc;
         tc.id = b.id;
@@ -948,7 +956,7 @@ Result<ChatResponse> parseAnthropicResponse(const json::Value& v) {
         std::string t = b.at("type").asStr();
         if (t == "text")
             r.text += b.at("text").asStr();
-        else if (t == "thinking" || t == "redacted_thinking") thinking.push_back(b);
+        else if (isThinking(b) || t == "fallback") thinking.push_back(b);
         else if (t == "tool_use") {
             ToolCall c;
             c.id = b.at("id").asStr();

@@ -683,6 +683,15 @@ About a model (in `models`, or in `providers` as defaults for all of theirs):
 | `price` | USD per 1M tokens, for cost estimates where the catalog has none |
 
 Matching explicit `provider:model` specs inherit the alias settings too.
+`headers` and `body` reach provider features pocket does not know. With this one,
+another Claude model answers when a safety classifier refuses a request:
+
+```json
+{ "providers": { "anthropic": {
+  "headers": { "anthropic-beta": "server-side-fallback-2026-07-01" },
+  "body": { "fallbacks": "default" }
+} } }
+```
 
 `--max-tokens N` overrides the model's completion budget for this invocation.
 The effective budget is capped at a quarter of the context window; unpublished

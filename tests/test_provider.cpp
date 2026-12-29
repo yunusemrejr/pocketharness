@@ -240,6 +240,34 @@ TEST(provider_OpenAi_Image_Body) {
     return "";
 }
 
+// With "fallbacks" in the request body, another model may continue an answer the
+// first one refused to finish. Calls and thinking from before that point are void.
+TEST(provider_Anthropic_Server_Side_Fallback) {
+    AnthropicStreamAcc acc;
+    for (const char* event : {
+             R"({"type":"message_start","message":{"model":"claude-opus-4-8","usage":{"input_tokens":9}}})",
+             R"({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":"old"}})",
+             R"({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"First "}})",
+             R"({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"bash","input":{}}})",
+             R"({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"half"}})",
+             R"({"type":"content_block_start","index":3,"content_block":{"type":"fallback","from":{"model":"claude-opus-5-6"},"to":{"model":"claude-opus-4-8"}}})",
+             R"({"type":"content_block_start","index":4,"content_block":{"type":"thinking","thinking":"","signature":"new"}})",
+             R"({"type":"content_block_start","index":5,"content_block":{"type":"text","text":"second"}})",
+             R"({"type":"content_block_start","index":6,"content_block":{"type":"tool_use","id":"t2","name":"read","input":{"path":"a"}}})",
+             R"({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}})", R"({"type":"message_stop"})"})
+        acc.feed(json::parse(event).value);
+    auto r = acc.finish();
+    CHECK_EQ(r.error, std::string());
+    CHECK_EQ(r.text, std::string("First second"));
+    CHECK_EQ(r.calls.size(), (size_t)1);
+    CHECK_EQ(r.calls[0].id, std::string("t2"));
+    const auto& kept = r.replay.at("thinking");
+    CHECK_EQ(kept.size(), (size_t)2);
+    CHECK_EQ(kept.at(0).at("type").asStr(), std::string("fallback"));
+    CHECK_EQ(kept.at(1).at("signature").asStr(), std::string("new"));
+    return "";
+}
+
 TEST(provider_Anthropic_Image_Body) {
     ChatRequest req;
     req.model = mkModel();
