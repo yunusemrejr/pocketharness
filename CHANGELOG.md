@@ -69,6 +69,14 @@ provider entries, and less time spent between model and tool.
   to 2.4 MB costs pocket 21 ms instead of 71 (medians, instant local model,
   [measurements](docs/runtime-efficiency.md)).
 
+**Sessions**
+
+- A new session no longer opens with up to a dozen notes about sessions in the
+  same folder that ended long ago. It hears of those at work right now; a resumed
+  one also learns which files others changed since it last looked.
+- Fix a rare crash while exiting: the disk watchdog could read a list that was
+  just being freed.
+
 **Earlier in this cycle**
 
 - Preserve exact distilled/deduplicated model-visible tool results on resume,

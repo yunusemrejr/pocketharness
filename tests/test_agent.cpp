@@ -1020,10 +1020,11 @@ TEST(agent_Workspace_Notices_Stay_Out_Of_Frozen_Prefix) {
     opts.sessionId = own.value;
     opts.tools = &env;
     opts.model = resolveModel(defaultConfig(), "glm").value;
-    bool notice = false;
+    std::string heard;  // the notes in the latest request
     opts.request = [&](const ChatRequest& req, const ChatCallbacks&) {
+        heard.clear();
         for (const auto& m : req.messages)
-            notice |= m.content.find("src/shared.cpp") != std::string::npos;
+            if (startsWith(m.content, "[workspace activity")) heard += m.content;
         ChatResponse r;
         r.text = "done";
         return Result<ChatResponse>::Ok(r);
@@ -1031,9 +1032,64 @@ TEST(agent_Workspace_Notices_Stay_Out_Of_Frozen_Prefix) {
     Agent a(opts);
     auto prefix = a.systemPrompt();
     CHECK(a.runTurn("go").empty());
-    CHECK(notice);
+    CHECK_EQ(heard, std::string());  // that session is over, and nothing has been read yet
+    CHECK(sessionWorkspacePublish(dir, peer.value, "changed", "src/shared.cpp").ok);
+    CHECK(a.runTurn("go on").empty());
+    CHECK(heard.find("src/shared.cpp") != std::string::npos);
     CHECK_EQ(a.systemPrompt(), prefix);
     CHECK(a.systemPrompt().find("src/shared.cpp") == std::string::npos);
+    rmRf(dir);
+    return "";
+}
+
+TEST(agent_Workspace_Notices_Tell_The_Past_From_The_Present) {
+    std::string dir = makeTempDir("pocket-peers");
+    HomeGuard home(dir);
+    ToolEnv env;
+    env.workspace = dir;
+    AgentOpts opts;
+    opts.tools = &env;
+    opts.model = resolveModel(defaultConfig(), "glm").value;
+    std::string heard;
+    opts.request = [&](const ChatRequest& req, const ChatCallbacks&) {
+        heard.clear();
+        for (const auto& m : req.messages)
+            if (startsWith(m.content, "[workspace activity")) heard += m.content;
+        ChatResponse r;
+        r.text = "done";
+        return Result<ChatResponse>::Ok(r);
+    };
+    auto start = [&](const std::string& id, const std::string& prompt) {
+        opts.sessionId = id;
+        Agent agent(opts);
+        const bool known = readFileBounded(sessionDir() + "/" + id + ".jsonl", 1 << 20).value.find("question") != std::string::npos;
+        if (known && !agent.restore(id).ok) return std::string("cannot restore");
+        return agent.runTurn(prompt);
+    };
+    auto says = [&](const std::string& text) { return heard.find(text) != std::string::npos; };
+    auto done = sessionCreate(), crashed = sessionCreate(), busy = sessionCreate(), own = sessionCreate(), other = sessionCreate();
+    CHECK(done.ok && crashed.ok && busy.ok && own.ok && other.ok);
+    auto held = sessionLock(busy.value);  // what a running pocket holds
+    CHECK(held.ok);
+    // 200 notices: the log keeps the last 128 and forgets the rest.
+    for (int i = 0; i < 100; ++i)
+        for (const char* type : {"working", "idle"}) CHECK(sessionWorkspacePublish(dir, done.value, type, "old turn").ok);
+    CHECK(sessionWorkspacePublish(dir, busy.value, "changed", "earlier.cpp").ok);
+    CHECK(sessionWorkspacePublish(dir, crashed.value, "working", "turn in progress").ok);
+    CHECK(sessionWorkspacePublish(dir, crashed.value, "changed", "crashed.cpp").ok);
+    CHECK_EQ(start(own.value, "first question"), std::string());
+    CHECK_EQ(heard, std::string());  // nobody is at work: no note, and no "activity expired"
+    CHECK(sessionWorkspacePublish(dir, busy.value, "working", "turn in progress").ok);
+    CHECK(sessionWorkspacePublish(dir, busy.value, "changed", "current.cpp").ok);
+    CHECK_EQ(start(other.value, "another question"), std::string());
+    CHECK(says(busy.value + " changed: current.cpp") && !says("earlier.cpp") && !says("crashed.cpp") && !says("old turn"));
+    // Back in the first conversation: what others changed since, not what they did before.
+    CHECK(sessionWorkspacePublish(dir, done.value, "working", "old turn").ok);
+    CHECK(sessionWorkspacePublish(dir, done.value, "changed", "since.cpp").ok);
+    CHECK(sessionWorkspacePublish(dir, done.value, "idle", "old turn").ok);
+    CHECK_EQ(start(own.value, "second question"), std::string());
+    CHECK(says("since.cpp") && says("current.cpp") && !says("crashed.cpp") && !says("old turn") && !says("expired"));
+    close(held.value);
     rmRf(dir);
     return "";
 }
@@ -4192,6 +4248,60 @@ TEST(agent_Compaction_Reads_The_Log_From_A_Warm_Cache) {
         CHECK_EQ(agent.messageCount(), (size_t)9);  // summary plus the usual tail
         CHECK(agent.stats().inTokens == 30000 * (long)script.seen.size());  // every attempt is billed
     }
+    return "";
+}
+
+TEST(agent_Log_Cut_Anywhere_Resumes_A_Valid_Conversation) {
+    std::string home = makeTempDir("pocket-cut-log");
+    HomeGuard guard(home);
+    DoubleTools tools;
+    CHECK(tools.ok && boxWrite(tools.auth, "note.txt", "evidence", 0644).ok);
+    auto id = sessionCreate();
+    CHECK(id.ok);
+    CacheScript script;
+    script.reply = [&](size_t n, const ChatRequest& req, ChatResponse& r) {
+        used(r, 1000, 900);
+        r.text = "answer " + std::to_string(n);
+        if (req.messages.back().content.find("Summarize the work log") != std::string::npos) r.text = "SUMMARY of the work";
+        else if (n % 3) for (const char* call : {"a", "b"}) r.calls.push_back({call + std::to_string(n), "read", R"({"path":"note.txt"})"});
+    };
+    AgentOpts opts;
+    opts.sessionId = id.value;
+    opts.model = resolveModel(defaultConfig(), "glm").value;
+    opts.tools = &tools.env;
+    opts.request = std::ref(script);
+    {
+        Agent agent(opts);
+        for (int i = 0; i < 6; ++i) CHECK(agent.runTurn("question " + std::to_string(i)).empty());
+        CHECK(agent.compactNow().empty());
+        CHECK(agent.runTurn("question 6").empty());
+    }
+    // A crash or a power cut leaves any prefix of the log, whole lines or not.
+    const std::string path = sessionDir() + "/" + id.value + ".jsonl";
+    const std::string log = readFileBounded(path, 1 << 20).value;
+    const size_t asked = log.find("question 0"), summary = log.find("SUMMARY of the work");
+    CHECK(asked < summary && summary < log.size());
+    script.reply = [](size_t, const ChatRequest&, ChatResponse& r) { r.text = "back to work"; };
+    size_t from = 0, cuts = 0;
+    for (size_t end = 0; (end = log.find('\n', from)) != std::string::npos; from = end + 1) {
+        for (size_t cut : {(from + end) / 2, end + 1}) {
+            CHECK(atomicWriteFile(path, log.substr(0, cut), 0600, false).ok);
+            Agent resumed(opts);
+            CHECK(resumed.restore(id.value).ok);
+            CHECK(resumed.runTurn("go on").empty());
+            const auto& sent = script.seen.back().messages;
+            CHECK_EQ(validateHistory(sent), std::string());
+            CHECK_EQ(sent.back().role, std::string("user"));
+            CHECK(sent.back().content.find("go on") != std::string::npos);
+            // Whatever had reached the disk is still there: the text itself or its summary.
+            const std::string wire = json::stringify(buildOpenAiBody(script.seen.back()));
+            if (from > summary) CHECK(wire.find("SUMMARY of the work") != std::string::npos);
+            else if (from > asked) CHECK(wire.find("question 0") != std::string::npos);
+            ++cuts;
+        }
+    }
+    CHECK(cuts > 60);
+    rmRf(home);
     return "";
 }
 

@@ -949,8 +949,9 @@ picker show the last recorded stop reason. Timestamped outcome events are saved
 separately from the conversation sent to the model.
 
 Same-workdir sessions exchange bounded status and file-change notices through a
-separate directory scoped to that workspace. Conversations, role choices and
-model history stay separate. Native write/edit/undo operations share an
+separate directory scoped to that workspace. A new session hears only of those at
+work right now, a resumed one also which files others changed since it last
+looked. Conversations, role choices and model history stay separate. Native write/edit/undo operations share an
 interruptible advisory lock; undo refuses to replace a file changed by another
 writer. Arbitrary bash commands and external editors still require coordination.
 Recursive children inherit model settings without implicitly receiving keys,

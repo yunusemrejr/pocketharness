@@ -111,6 +111,7 @@ struct SessionMeta {
     std::string systemSource;  // "" = built-in base prompt, else override path
     std::string thinking;  // this session's level ("" = config default)
     std::string workspace;
+    long workspaceSequence = 0;  // last notice from other sessions it has seen
     // Cumulative counters (restored on resume so /session tells the truth).
     long turns = 0, toolCalls = 0, compactions = 0;
     long inTokens = 0, outTokens = 0, cacheHit = 0, cacheMiss = 0, genMs = 0;

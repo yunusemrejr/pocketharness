@@ -356,7 +356,8 @@ class Agent {
     } cache_;
     int effortChanges_ = 0, effortMisses_ = 0;  // ... of a cached conversation, and how many lost the cache
     long outputBoost_ = 1;  // doubled when replies hit the output cap (session-wide)
-    long workspaceSequence_ = 0;
+    long workspaceSequence_ = 0;     // the last peer notice this conversation has seen
+    bool workspaceRead_ = false;     // ... and whether this process has looked yet
     int deliverableNags_ = 0;         // corrections sent for a still-missing named output this goal run
     // Per-turn overseer state.
     size_t turnStart_ = 0;
