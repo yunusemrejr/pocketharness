@@ -1,6 +1,7 @@
 // PocketHarness - sandbox implementation, part 1: probing + contained files.
 #include "sandbox.h"
 
+#include <cstring>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

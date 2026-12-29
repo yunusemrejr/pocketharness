@@ -4,6 +4,7 @@
 // support, vision and prices appear without anyone editing a list.
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <vector>
 

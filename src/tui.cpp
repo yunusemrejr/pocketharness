@@ -1,7 +1,9 @@
 // PocketHarness - TUI part 1: terminal, colors, markdown-ish render, editor.
 #include "tui.h"
 
+#include <algorithm>
 #include <cctype>
+#include <exception>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>

@@ -1,6 +1,7 @@
 // PocketHarness tests - terminal line rendering + escape safety.
 #include "mini.h"
 
+#include <algorithm>
 #include <fcntl.h>
 #include <locale.h>
 #include <poll.h>

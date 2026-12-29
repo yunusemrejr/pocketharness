@@ -1,6 +1,7 @@
 // Music, mixing, loudness, narration scripts and the video-work gate.
 #include "mini.h"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <limits>

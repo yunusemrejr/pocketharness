@@ -1,6 +1,7 @@
 // PocketHarness - agent loop implementation.
 #include "agent.h"
 
+#include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <string.h>

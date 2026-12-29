@@ -1,4 +1,5 @@
 // PocketHarness - native intelligence implementation.
+#include <cstring>
 #include <ctime>
 #include "brain.h"
 

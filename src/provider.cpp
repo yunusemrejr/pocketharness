@@ -1,6 +1,7 @@
 // PocketHarness - provider implementation, part 1: bodies + stream parsing.
 #include "provider.h"
 
+#include <cstring>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>

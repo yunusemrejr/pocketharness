@@ -1,6 +1,7 @@
 // PocketHarness tests - native intelligence, catalog, overseer, codex wire.
 #include "mini.h"
 
+#include <algorithm>
 #include <cmath>
 #include <thread>
 #include <vector>
