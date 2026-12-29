@@ -421,9 +421,6 @@ TEST(tools_ReadOnly_Blocks_Mutations_Allows_Evidence) {
     CHECK(rd.ok && rd.output.find("hello") != std::string::npos);
     auto ls = runTool(f.env, "bash", R"({"command":"ls"})");
     CHECK(ls.ok && ls.output.find("note.txt") != std::string::npos);
-    auto defs = readOnlyToolDefs();
-    CHECK_EQ(defs.size(), (size_t)2);
-    CHECK(defs[0].name == "read" && defs[1].name == "bash");
     return "";
 }
 

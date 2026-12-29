@@ -198,6 +198,45 @@ TEST(brain_Quirks_Tell_A_Wrong_Level_From_A_Missing_Capability) {
     return "";
 }
 
+TEST(brain_Quirks_Read_The_Output_Limit) {
+    SentFeatures sent;
+    sent.maxTokens = 524288;
+    auto cap = [&](const std::string& err) { return quirkFromError("HTTP 400: " + err, sent); };
+    CHECK_EQ(cap("max_tokens: 524288 > 128000, which is the maximum allowed number of output tokens for claude-opus-4-20250514"),
+             std::string("max_output=128000"));
+    CHECK_EQ(cap("max_tokens is too large: 524288. This model supports at most 16,384 completion tokens, whereas you provided 524288."),
+             std::string("max_output=16384"));
+    CHECK_EQ(cap("Invalid max_tokens value, the valid range of max_tokens is [1, 8192]"), std::string("max_output=8192"));
+    CHECK_EQ(cap("it has a maxOutputTokens value of 524288 but the supported range is from 1 (inclusive) to 65537 (exclusive)."),
+             std::string("max_output=65536"));
+    // Naming the parameter that was used is not a request for the other one.
+    sent.tokenParameter = "max_completion_tokens";
+    CHECK_EQ(cap("`max_completion_tokens` must be less than or equal to `32768`, the maximum value for this model is less than the `context_window`"),
+             std::string("max_output=32768"));
+    CHECK_EQ(cap("Unsupported parameter: 'max_completion_tokens'"), std::string("max_tokens"));
+    // Prompt and reply together: shortening the reply is not the lesson.
+    CHECK_EQ(cap("'max_tokens' is too large: 524288. This model's maximum context length is 32768 tokens and your request has 30000 input tokens"),
+             std::string());
+    CHECK_EQ(cap("max_tokens must be an integer for glm-4.5-2024 and v3.2048"), std::string());
+
+    std::string home = makeTempDir("pocket-output-cap");
+    HomeGuard guard(home);
+    brainNoteQuirk("p:m", "max_output=16384");
+    brainNoteQuirk("p:m", "no_stream_usage");
+    brainNoteQuirk("p:m", "max_output=8192");  // a newer answer replaces the older one
+    auto known = brainQuirks("p:m");
+    CHECK_EQ(known.size(), (size_t)2);
+    CHECK(std::find(known.begin(), known.end(), "max_output=8192") != known.end());
+    ChatRequest req;
+    req.model = resolveModel(defaultConfig(), "glm").value;
+    req.maxTokens = 65536;
+    CHECK(applyQuirk(req.model.options, "max_output=8192") && !applyQuirk(req.model.options, "max_output=8192"));
+    CHECK_EQ(buildOpenAiBody(req).at("max_tokens").asInt(), 8192L);
+    CHECK_EQ(buildAnthropicBody(req).at("max_tokens").asInt(), 8192L);
+    rmRf(home);
+    return "";
+}
+
 TEST(brain_Quirks_Never_Blame_The_Model_For_Its_History) {
     SentFeatures s;
     s.reasoning = s.replay = true;
@@ -265,6 +304,12 @@ TEST(catalog_Parses_OpenRouter_And_Bare_Shapes) {
     auto bare = parseCatalog("together", R"([{"id":"m1","type":"chat","context_length":32768,"pricing":{"input":0.2,"output":0.6}},{"id":"e","type":"embedding"}])");
     CHECK(bare.size() == 1 && bare[0].outPrice == 0.6 && bare[0].reasoning == -1);
     CHECK(bare[0].cacheReadPrice == -1);
+    auto limits = parseCatalog("x", R"([{"id":"router","context_length":200000,"top_provider":{"max_completion_tokens":65536}},
+        {"id":"claude","max_input_tokens":1000000,"max_tokens":128000},{"id":"gemini","inputTokenLimit":1048576,"outputTokenLimit":65536},
+        {"id":"window","context_length":32768,"max_tokens":32768}])");
+    CHECK_EQ(limits.size(), (size_t)4);
+    CHECK(limits[0].maxOutput == 65536 && limits[1].maxOutput == 128000 && limits[2].maxOutput == 65536);
+    CHECK_EQ(limits[3].maxOutput, -1L);  // here max_tokens is the whole window
     auto cached = parseCatalog("openrouter", R"({"data":[{"id":"a/c","pricing":{"prompt":"0.000003","completion":"0.000015",
         "input_cache_read":"0.0000003","input_cache_write":"0.00000375"}}]})");
     CHECK(cached.size() == 1 && std::fabs(cached[0].cacheReadPrice - 0.3) < 1e-9 && std::fabs(cached[0].cacheWritePrice - 3.75) < 1e-9);

@@ -54,21 +54,6 @@ std::vector<ToolDef> nativeToolDefs() {
     };
 }
 
-std::vector<ToolDef> readOnlyToolDefs() {
-    std::vector<ToolDef> out;
-    for (const auto& d : nativeToolDefs()) {
-        if (d.name == "read") out.push_back(d);
-        else if (d.name == "bash")
-            out.push_back({"bash",
-                           "Run ONE simple read-only command (no pipes, redirection, lists, or "
-                           "substitution) to gather evidence: ls, find, grep, rg, git status/diff/log/show, "
-                           "cat, head, tail, wc, file, diff, tree, fd, stat, du. Writes, edits, installs, "
-                           "network use, and anything outside the allowlist are blocked.",
-                           d.paramsJson});
-    }
-    return out;
-}
-
 namespace {
 
 void emit(ToolEnv& env, const std::string& line) {
@@ -728,7 +713,7 @@ ToolResult runTool(ToolEnv& env, const std::string& name, const std::string& arg
             r.output = name + ": args must be a JSON object";
             return r;
         }
-        args = v.value;
+        args = std::move(v.value);
     }
     static const auto schemas = [] {
         std::map<std::string, json::Value> out;
@@ -744,12 +729,12 @@ ToolResult runTool(ToolEnv& env, const std::string& name, const std::string& arg
         {"file_path", "path"}, {"filePath", "path"}, {"file", "path"}, {"cmd", "command"},
         {"old_string", "old_text"}, {"new_string", "new_text"}, {"timeout_sec", "timeout"}};
     json::Object clean;
-    for (const auto& [rawKey, raw] : args.asObj()) {
+    for (auto& [rawKey, raw] : args.asObj()) {
         auto alias = aliases.find(rawKey);
         const std::string& key = alias != aliases.end() && !args.has(alias->second) ? alias->second : rawKey;
         std::string type = schema->second.at("properties").at(key).at("type").asStr();
         if (type.empty() || raw.isNull()) continue;
-        json::Value value = raw;
+        json::Value value = std::move(raw);  // whole files travel through here
         if (type == "integer" && value.isStr()) {
             std::string s = trim(value.asStr());
             if (!s.empty() && s.size() < 10 && s.find_first_not_of("0123456789") == std::string::npos)

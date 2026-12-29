@@ -30,6 +30,7 @@ double price(const json::Value& v, bool perToken) {
 json::Value toJson(const CatalogModel& m) {
     json::Object o{{"id", m.id}};
     if (m.context > 0) o["ctx"] = m.context;
+    if (m.maxOutput > 0) o["mo"] = m.maxOutput;
     if (m.reasoning >= 0) o["think"] = (long)m.reasoning;
     if (!m.floor.empty()) o["floor"] = m.floor;
     if (m.vision) o["vision"] = true;
@@ -45,6 +46,7 @@ CatalogModel fromJson(const std::string& provider, const json::Value& v) {
     m.provider = provider;
     m.id = v.at("id").asStr();
     m.context = v.at("ctx").asInt(-1);
+    m.maxOutput = v.at("mo").asInt(-1);
     m.reasoning = (int)v.at("think").asInt(-1);
     m.floor = v.at("floor").asStr();
     m.vision = v.at("vision").asBool();
@@ -100,6 +102,11 @@ std::vector<CatalogModel> parseCatalog(const std::string& provider, const std::s
             long n = e.at("top_provider").at("context_length").asInt(-1);
             if (n >= 512 && n <= 10000000) m.context = n;
         }
+        // OpenRouter, Groq, Gemini, Anthropic. "max_tokens" alone is ambiguous:
+        // elsewhere it can mean the whole window.
+        for (long n : {e.at("top_provider").at("max_completion_tokens").asInt(-1), e.at("max_completion_tokens").asInt(-1),
+                       e.at("outputTokenLimit").asInt(-1), e.has("max_input_tokens") ? e.at("max_tokens").asInt(-1) : -1L})
+            if (n >= 256 && n <= 10000000) { m.maxOutput = n; break; }
         const auto& sp = e.at("supported_parameters");
         if (sp.isArr()) {
             m.reasoning = 0;
@@ -244,6 +251,7 @@ void catalogApplyFrom(const Config& cfg, const std::vector<CatalogModel>& all, R
     bool pinned = hasExplicitContext(cfg, m.provider.name, m.model);
     if (c && c->reasoning == 0 && m.options.reasoning == "auto") m.options.reasoning = "none";
     if (c && c->reasoning == 1) m.options.thinkOff = c->floor.empty() ? "disable" : c->floor;
+    if (c && c->maxOutput > 0) m.options.maxOutput = c->maxOutput;
     if (c) {
         auto fill = [](double& mine, double published) { if (mine < 0) mine = published; };
         fill(m.options.inPrice, c->inPrice);

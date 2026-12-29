@@ -207,6 +207,8 @@ class Agent {
 
     // Force compaction now (used by /compact). Error text or "".
     std::string compactNow();
+    // Recent and long enough that re-reading it uncached would hurt.
+    bool cacheIsWarm(const ResolvedModel& m, long minTokens) const;
 
     // Goal mode: work, then audit, preserving progress on cancellation/error.
     // These methods and getters belong to the worker, or the idle UI after
@@ -277,6 +279,9 @@ class Agent {
     std::string runDoublePass();
     void recordOutcome(const std::string& scope, const std::string& reason, const std::string& detail);
     Result<ChatResponse> requestOnce();
+    ChatRequest conversationRequest(const ResolvedModel& m) const;
+    void noteCache(const ChatRequest& req, const ChatResponse& r);
+    std::string summarizeInPlace();
     std::string effectiveThinking() const;
     // With `deferred`, usage is collected there instead of recorded, so
     // concurrent side requests never touch stats_ off the calling thread.
@@ -299,6 +304,7 @@ class Agent {
     std::string maybeCompact();
     long completionBudget() const;
     long estimateContext() const;
+    bool recoverFromOverflow(const std::string& error);
     void invalidateContextEstimate() const { estimatedTokens_ = -1; estimatedMessages_ = 0; }
     void recordResponse(const ChatResponse& response, long elapsedMs, const ResolvedModel* m = nullptr,
                         bool side = false);
@@ -340,6 +346,13 @@ class Agent {
     std::vector<SessionMeta::Reminder> reminders_;
     bool turnMadeProgress_ = false;
     std::deque<size_t> goalObservations_;  // bounded fingerprints; never a completion verdict
+    // What the last conversation request left in its provider's prompt cache.
+    struct CacheRecord {
+        std::string model, thinking;
+        long maxTokens = 0, prompt = -1, hit = -1;
+        int64_t atMs = 0;
+    } cache_;
+    int effortChanges_ = 0, effortMisses_ = 0;  // ... of a cached conversation, and how many lost the cache
     long outputBoost_ = 1;  // doubled when replies hit the output cap (session-wide)
     long workspaceSequence_ = 0;
     int deliverableNags_ = 0;         // corrections sent for a still-missing named output this goal run

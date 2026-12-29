@@ -43,6 +43,7 @@ struct ModelOptions {
     // lowest effort (such models otherwise default to high/max effort).
     std::string thinkOff{};
     std::string efforts{};  // learned: the only reasoning levels accepted, "low,medium,high"
+    long maxOutput = 0;     // most tokens the model can reply with, published or learned; 0 unknown
     json::Value body{};  // extra request fields, merged last; null removes one
     // USD per 1M tokens, -1 unknown. Config wins over the catalog.
     double inPrice = -1, outPrice = -1, cacheReadPrice = -1, cacheWritePrice = -1;

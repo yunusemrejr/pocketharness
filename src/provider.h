@@ -139,6 +139,9 @@ struct ClaudeTraits {
 };
 ClaudeTraits claudeTraits(const std::string& modelId);
 
+// "provider:model": what learned quirks and stored reasoning are filed under.
+std::string modelKey(const ResolvedModel& m);
+
 // True when this model's prompt cache is keyed on reasoning effort: changing
 // it mid-conversation re-reads the whole history at full price.
 bool effortKeysCache(const ResolvedModel& m);

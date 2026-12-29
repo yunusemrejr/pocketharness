@@ -14,6 +14,7 @@ namespace pocket {
 struct CatalogModel {
     std::string provider, id;
     long context = -1;   // -1 unpublished
+    long maxOutput = -1;
     int reasoning = -1;  // -1 unknown, 0 no, 1 yes (published supported_parameters)
     std::string floor;   // mandatory reasoner: its lowest supported effort ("" = can be disabled)
     bool vision = false;

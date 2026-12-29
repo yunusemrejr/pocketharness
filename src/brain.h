@@ -59,7 +59,7 @@ const char* taskScaleName(TaskScale scale);
 
 // Learned state, persisted in stateDir()/brain.json (small, atomic writes).
 // quirks: per "provider:model" wire incompatibilities discovered from 400s
-//   (no_reasoning, no_stream_usage, max_tokens, max_completion_tokens).
+//   (no_reasoning, no_stream_usage, max_tokens, max_output=N, ...).
 // health: per route (provider:model[@routing]) EWMA of request success and
 //   latency, so two models behind one gateway are judged separately. Entries
 //   not refreshed for a week are treated as unknown (stale health expires).
@@ -79,6 +79,7 @@ std::string brainStatus();                        // human summary, one line per
 // What a rejected request carried, as far as a 400 could be about it.
 struct SentFeatures {
     std::string tokenParameter = "max_tokens";
+    long maxTokens = 0;      // its value
     std::string effort{};    // reasoning level on the wire ("" = none sent)
     std::string thinking{};  // thinking.type on the wire ("adaptive", "enabled", ...)
     bool reasoning = false;  // any reasoning knob at all

@@ -117,6 +117,18 @@ std::string buildSystemPrompt(const std::string& workspace, const std::string& a
     return sys;
 }
 
+namespace {
+// Newer Claude models sign their reasoning for the exact conversation it was
+// made in. After an edit to that conversation the blocks are only good for an
+// HTTP 400, so they go. Everyone else's stored reasoning stays valid.
+void unbindReplay(std::vector<ChatMessage>& msgs, size_t from) {
+    for (size_t i = from; i < msgs.size(); ++i) {
+        const std::string key = msgs[i].replay.at("model").asStr();  // "provider:model"
+        if (claudeTraits(key.substr(key.find(':') + 1)).bindsReplay) msgs[i].replay = json::Value{};
+    }
+}
+}  // namespace
+
 Agent::Agent(AgentOpts opts) : opts_(std::move(opts)) {
     toolDefs_ = nativeToolDefs();
     ensureMeta();
@@ -233,6 +245,7 @@ VoidResult Agent::restore(const std::string& sessionId) {
     messages_.clear();
     invalidateContextEstimate();
     std::vector<ChatImage> imgBuf;  // image events attach to the next user message
+    size_t edited = std::string::npos;  // first message that is not what the model saw
     std::map<std::string, ToolCall> historicalCalls;
     for (size_t i = 0; i < loaded.value.events.size(); ++i) {
         const auto& ev = loaded.value.events[i];
@@ -246,6 +259,9 @@ VoidResult Agent::restore(const std::string& sessionId) {
                 if (originalRequest_.empty()) originalRequest_ = ev.text.substr(0, 65536);
                 latestRequest_ = ev.text.substr(0, 65536);
             }
+            // Pictures the model read itself are not kept in the log.
+            if (startsWith(ev.text, "[harness] ") && ev.text.find("image(s) you read, attached") != std::string::npos)
+                edited = std::min(edited, messages_.size());
             ChatMessage m{"user", ev.text, {}, ""};
             m.images = std::move(imgBuf);
             imgBuf.clear();
@@ -259,6 +275,7 @@ VoidResult Agent::restore(const std::string& sessionId) {
             if (startsWith(ev.imgFile, prefix) && ev.imgFile.find('/', prefix.size()) == std::string::npos) {
                 auto img = loadImageFile(ev.imgFile);
                 if (img.ok) imgBuf.push_back(std::move(img.value));
+                else edited = std::min(edited, messages_.size());
             }
         } else if (ev.type == "assistant") {
             messages_.push_back(ChatMessage{"assistant", ev.text, {}, ""});
@@ -310,8 +327,11 @@ VoidResult Agent::restore(const std::string& sessionId) {
             messages_.insert(messages_.begin(), ChatMessage{"user", "[Summary of earlier work]\n" + ev.text, {}, ""});
             messages_.front().replay = json::Object{{"compact_summary",
                 ev.replay.has("summary") ? ev.replay.at("summary").asStr() : ev.text.substr(0, 24000)}};
+            unbindReplay(messages_, 1);
+            edited = edited == std::string::npos || edited < cut ? std::string::npos : edited - cut + 1;
         }
     }
+    unbindReplay(messages_, edited);
     // A crash after dispatch has an unknown outcome. Close the transcript
     // honestly; never rerun side effects automatically on resume.
     pendingImages_ = std::move(imgBuf);
@@ -573,6 +593,22 @@ std::string Agent::attachImage(const std::string& path) {
     return "";
 }
 
+namespace {
+int thinkingRank(const std::string& level) {
+    static const char* kLevels[] = {"off", "minimal", "low", "medium", "high", "xhigh", "max"};
+    for (int i = 0; i < 7; ++i)
+        if (level == kLevels[i]) return i;
+    return 0;
+}
+
+long messageTokens(const ChatMessage& m) {
+    long n = estTokens(m.content) + 24 + (long)m.images.size() * kImageEstTokens;
+    for (const auto& tc : m.toolCalls) n += estTokens(tc.argsJson) + 16;
+    if (!m.replay.isNull()) n += estTokens(json::stringify(m.replay));
+    return n;
+}
+}  // namespace
+
 long Agent::estimateContext() const {
     if (estimatedTokens_ < 0) {
         estimatedTokens_ = estTokens(system_);
@@ -580,13 +616,8 @@ long Agent::estimateContext() const {
         for (const auto& t : toolDefs_)
             estimatedTokens_ += estTokens(t.description) + estTokens(t.paramsJson);
     }
-    for (; estimatedMessages_ < messages_.size(); ++estimatedMessages_) {
-        const auto& m = messages_[estimatedMessages_];
-        estimatedTokens_ += estTokens(m.content) + 24;
-        for (const auto& tc : m.toolCalls) estimatedTokens_ += estTokens(tc.argsJson) + 16;
-        estimatedTokens_ += (long)m.images.size() * kImageEstTokens;
-        if (!m.replay.isNull()) estimatedTokens_ += estTokens(json::stringify(m.replay));
-    }
+    for (; estimatedMessages_ < messages_.size(); ++estimatedMessages_)
+        estimatedTokens_ += messageTokens(messages_[estimatedMessages_]);
     return estimatedTokens_;
 }
 
@@ -601,7 +632,32 @@ long Agent::completionBudget() const {
     base = std::clamp(base, 1L, 1048576L);
     // A user's explicit --max-tokens is a ceiling, not a starting suggestion.
     long boost = opts_.maxTokens > 0 ? 1 : outputBoost_;
-    return std::min(base * boost, std::min(1048576L, std::max(1L, contextMax() / 4)));
+    const long most = opts_.model.options.maxOutput;  // more than the model has is an HTTP 400
+    return std::min({base * boost, most > 0 ? most : 1048576L, std::max(1L, contextMax() / 4)});
+}
+
+bool Agent::cacheIsWarm(const ResolvedModel& m, long minTokens) const {
+    const int64_t lifetime = m.options.cacheTtl == "1h" ? 3600000 : 300000;
+    return cache_.model == m.spec && cache_.prompt >= minTokens && nowMs() - cache_.atMs < lifetime;
+}
+
+void Agent::noteCache(const ChatRequest& req, const ChatResponse& r) {
+    // Some models file the cached prefix under the reasoning effort. Nobody
+    // publishes a list, but it shows: change the level, and the conversation
+    // that was stored a moment ago is gone. When that is the rule rather than
+    // an accident, remember it.
+    if (cacheIsWarm(req.model, 4096) && stats_.recentHit > 0 && r.cacheHit >= 0 &&
+        cache_.thinking != req.thinking && !effortKeysCache(req.model)) {
+        ++effortChanges_;
+        const bool lost = r.cacheHit * 4 < cache_.prompt;
+        effortMisses_ += lost;
+        if (lost && effortMisses_ >= 2 && effortMisses_ * 2 > effortChanges_) {
+            brainNoteQuirk(modelKey(req.model), "effort_keys_cache");
+            if (opts_.onNotice)
+                opts_.onNotice("learned " + modelKey(req.model) + " quirk: effort_keys_cache; keeping one reasoning level while its cache is warm");
+        }
+    }
+    cache_ = {req.model.spec, req.thinking, req.maxTokens, r.inTokens, r.cacheHit, nowMs()};
 }
 
 std::string validateHistory(const std::vector<ChatMessage>& msgs) {
@@ -658,10 +714,22 @@ bool stripImages(std::vector<ChatMessage>& msgs) {
 }
 }  // namespace
 
+// The conversation as every request sends it: extend it at the end only, or
+// the provider's prompt cache starts over.
+ChatRequest Agent::conversationRequest(const ResolvedModel& m) const {
+    ChatRequest req;
+    req.model = m;
+    req.system = system_;      // frozen prefix: byte-identical every request
+    req.messages = messages_;  // results were capped once on arrival
+    req.tools = toolDefs_;     // fixed schemas in fixed order
+    req.sessionTag = orSessionId_;
+    if (std::find(blind_.begin(), blind_.end(), m.spec) != blind_.end()) stripImages(req.messages);
+    return req;
+}
+
 Result<ChatResponse> Agent::requestOnce() {
     std::string bad = validateHistory(messages_);
     if (!bad.empty()) return Result<ChatResponse>::Err("corrupt conversation history: " + bad);
-    ChatRequest req;
     const ResolvedModel* selected = &opts_.model;
     bool images = false;
     for (const auto& m : messages_) images |= !m.images.empty();
@@ -670,7 +738,13 @@ Result<ChatResponse> Agent::requestOnce() {
         const auto& fast = opts_.fast[0];
         long budget = std::min(opts_.maxTokens > 0 ? opts_.maxTokens : std::max(1L, fast.options.maxTokens),
                                std::max(1L, fast.context / 4));
-        if (contextUsed() + budget <= fast.context) selected = &fast;
+        // Reading a long conversation from the main model's warm cache can be
+        // cheaper than the fast model reading it for the first time.
+        const double cached = opts_.model.options.cacheReadPrice >= 0 ? opts_.model.options.cacheReadPrice
+                                                                      : opts_.model.options.inPrice / 4;
+        const bool stay = cacheIsWarm(opts_.model, 16384) && cache_.hit * 2 > cache_.prompt &&
+                          !(fast.options.inPrice >= 0 && fast.options.inPrice < cached);
+        if (!stay && contextUsed() + budget <= fast.context) selected = &fast;
     }
     if (lastRequestModel_ != selected->spec) {
         stats_.lastPrompt = -1;
@@ -680,23 +754,25 @@ Result<ChatResponse> Agent::requestOnce() {
                             " work to " + selected->spec);
         lastRequestModel_ = selected->spec;
     }
-    req.model = *selected;
-    req.system = system_;  // frozen prefix: byte-identical every request
-    req.messages = messages_;  // results were capped once on arrival
-    req.tools = toolDefs_;     // fixed schemas in fixed order
+    ChatRequest req = conversationRequest(*selected);
     // Empty-reply recovery may calm an adaptive OpenAI-style request, but it
     // must preserve explicit thinking and Anthropic's stable cache settings.
     bool calm = calmNext_ && opts_.thinking == "adaptive" && req.model.provider.protocol != "anthropic";
     req.thinking = calm ? "off" : effectiveThinking();
     if (opts_.thinking == "adaptive" && req.model.provider.protocol == "anthropic")
         req.thinking = "high";  // stable per-model cache prefix
+    // Where the effort is part of the cached prefix, thinking less about one
+    // round costs more than it saves: the whole history is read again at full
+    // price. Go up when the work asks for it, down only when nothing is lost.
+    if (opts_.thinking == "adaptive" && !calm && cacheIsWarm(req.model, 8192) && effortKeysCache(req.model) &&
+        thinkingRank(cache_.thinking) > thinkingRank(req.thinking))
+        req.thinking = cache_.thinking;
     calmNext_ = false;
     req.stream = true;
     req.maxTokens = completionBudget();
     req.maxTokens = std::min(req.maxTokens, std::max(1L, req.model.context / 4));
     if (selected != &opts_.model && opts_.maxTokens <= 0)
         req.maxTokens = std::min(req.maxTokens, std::max(1L, selected->options.maxTokens));
-    req.sessionTag = orSessionId_;
     ChatCallbacks cb;
     cb.cancel = opts_.cancel;
     cb.onToken = opts_.onToken;
@@ -751,6 +827,8 @@ Result<ChatResponse> Agent::requestOnce() {
         transient = !r.ok && isTransientProviderError(r.error);
         rejected = !r.ok && (startsWith(r.error, "HTTP 400") || startsWith(r.error, "HTTP 422"));
     }
+    // Too long for the model is not an outage: the caller shortens the history.
+    if (!r.ok && isContextOverflow(r.error) && compactCutPoint(messages_) < messages_.size()) return r;
     if ((transient || rejected) && !opts_.fallback.empty() && opts_.fallback[0].spec != opts_.model.spec && budgetLeft()) {
         if (contextUsed() >= opts_.fallback[0].context)
             return Result<ChatResponse>::Err(r.error + "; fallback context window is too small for this conversation");
@@ -778,9 +856,34 @@ Result<ChatResponse> Agent::requestOnce() {
     stats_.genMs += nowMs() - t0;
     if (!r.ok && !budgetLeft() && r.error != "cancelled") r.error += " (request time budget spent; not retrying further)";
     if (!r.ok) return r;
+    if (r.value.replayDropped) {
+        // The provider refused this model's stored reasoning. Do not offer it again.
+        for (auto& m : messages_)
+            if (m.replay.at("model").asStr() == modelKey(req.model)) m.replay = json::Value{};
+        invalidateContextEstimate();
+    }
     lastEstimate_ = estimateContext();
     if (!usageSeen) recordResponse(r.value, 0, used);
+    noteCache(req, r.value);
     return r;
+}
+
+// The provider says the conversation does not fit after all: a window smaller
+// than configured, or text that takes more tokens than estimated. Remember the
+// real size for this session and summarize. False when that changes nothing.
+bool Agent::recoverFromOverflow(const std::string& error) {
+    long limit = contextLimitFromError(error);
+    if (limit < 0) limit = contextUsed();
+    if (limit < opts_.model.context) {
+        opts_.model.context = std::max(1024L, limit);
+        if (opts_.onNotice)
+            opts_.onNotice(opts_.model.spec + " holds about " + std::to_string(opts_.model.context) +
+                           " tokens, less than configured (set \"context\" for it in config.json); summarizing older work");
+    } else if (opts_.onNotice) opts_.onNotice("conversation too long for " + opts_.model.spec + "; summarizing older work");
+    const int before = stats_.compactions;
+    std::string failed = compactNow();
+    if (!failed.empty() && opts_.onNotice) opts_.onNotice(failed);
+    return stats_.compactions != before && persistenceError_.empty();
 }
 
 Result<ChatResponse> Agent::sideRequest(const ResolvedModel& m, const std::string& system,
@@ -793,6 +896,7 @@ Result<ChatResponse> Agent::sideRequest(const ResolvedModel& m, const std::strin
     req.messages = {ChatMessage{"user", user, {}, ""}};
     req.thinking = "off";
     req.stream = false;
+    req.reusePrefix = false;
     req.maxTokens = std::min(maxTokens, std::max(256L, m.context / 4));
     long available = m.context - req.maxTokens - estTokens(system) - 128;
     if (available < 1) return Result<ChatResponse>::Err("side model context window too small");
@@ -917,8 +1021,37 @@ std::string cleanSummary(const std::string& text) {
     return markup && out.size() < 200 ? std::string() : out;
 }
 
+// Summarize inside the conversation: everything up to here is in the prompt
+// cache, so the model reads all of it for less than a separate request pays
+// for an excerpt. "" when the cache is cold, it does not fit, or no summary
+// came back; the separate request takes over then.
+std::string Agent::summarizeInPlace() {
+    if (!cacheIsWarm(opts_.model, 8192) || cache_.hit * 2 < cache_.prompt || !validateHistory(messages_).empty()) return "";
+    ChatRequest req = conversationRequest(opts_.model);
+    req.messages.push_back({"user", std::string("[harness] The conversation above is the work log. It is about to be replaced by your summary.\n") + kCompactAsk, {}, ""});
+    // Level and budget as before: some providers file the cache under them.
+    req.thinking = cache_.thinking;
+    req.maxTokens = cache_.maxTokens;
+    if (contextUsed() + req.maxTokens + 512 > opts_.model.context) return "";
+    ChatCallbacks cb;
+    cb.cancel = opts_.cancel;
+    cb.onNotice = opts_.onNotice;
+    bool usageSeen = false;
+    cb.onUsage = [&](const ChatResponse& usage) { usageSeen = true; recordResponse(usage, 0, &req.model, true); };
+    auto r = opts_.request(req, cb);
+    if (r.ok && !usageSeen) recordResponse(r.value, 0, &req.model, true);
+    return r.ok && r.value.calls.empty() ? cleanSummary(r.value.text) : "";
+}
+
 std::string Agent::compactNow() {
     size_t keepFrom = compactCutPoint(messages_, 8);
+    // On a short window the usual tail can be most of what does not fit.
+    for (size_t keep = 4; keep >= 2; keep /= 2) {
+        long tail = 0;
+        for (size_t i = keepFrom; i < messages_.size(); ++i) tail += messageTokens(messages_[i]);
+        if (tail <= contextMax() / 2) break;
+        if (size_t cut = compactCutPoint(messages_, keep); cut < messages_.size()) keepFrom = cut;
+    }
     if (keepFrom >= messages_.size()) return "";
     std::string old;
     for (size_t i = 0; i < keepFrom; ++i) {
@@ -950,6 +1083,7 @@ std::string Agent::compactNow() {
     req.messages = {ChatMessage{"user", old, {}, ""}};
     req.thinking = "off";
     req.stream = false;
+    req.reusePrefix = false;
     req.maxTokens = std::min(2048L, completionBudget());
     // Reserve prompt/schema overhead on small local context windows too.
     req.maxTokens = std::min(req.maxTokens, std::max(1L, req.model.context / 4));
@@ -970,9 +1104,10 @@ std::string Agent::compactNow() {
     cb.onNotice = opts_.onNotice;
     bool usageSeen = false;
     cb.onUsage = [&](const ChatResponse& usage) { usageSeen = true; recordResponse(usage, 0, &req.model, true); };
+    // A configured fast role is the cheaper summarizer the user picked.
+    std::string text = opts_.fast.empty() ? summarizeInPlace() : "";
     // One retry when the summarizer continues the log instead of summing it
     // up; then the native digest, so compaction never stores tool markup.
-    std::string text;
     for (int attempt = 0; attempt < 2 && text.empty(); ++attempt) {
         usageSeen = false;
         int64_t t0 = nowMs();
@@ -998,6 +1133,7 @@ std::string Agent::compactNow() {
     ++stats_.compactions;
     stats_.lastPrompt = -1;
     lastEstimate_ = 0;
+    cache_ = {};
     appendSession(checkpoint);
     if (!persistenceError_.empty()) return persistenceError_;
     retainToolEvidence(messages_, keepFrom);
@@ -1007,6 +1143,7 @@ std::string Agent::compactNow() {
     messages_.push_back(ChatMessage{"user", "[Summary of earlier work]\n" + summary, {}, ""});
     messages_.front().replay = json::Object{{"compact_summary", text.substr(0, 24000)}};
     messages_.insert(messages_.end(), kept.begin(), kept.end());
+    unbindReplay(messages_, 1);
     turnStart_ = turnStart_ >= keepFrom ? turnStart_ - keepFrom + 1 : 0;
     thinkNow_ = "high";  // re-orient after the summary
     if (opts_.onNotice) opts_.onNotice("context compacted (" + std::to_string(keepFrom) + " messages summarized)");
@@ -1035,7 +1172,8 @@ void Agent::pushUser(const std::string& text) {
         for (const auto& m : messages_) total += m.images.size();
         if (total > 12) {
             invalidateContextEstimate();
-            size_t keep = um.images.size() >= 4 ? 0 : 4 - um.images.size();
+            cache_.hit = 0;  // what follows the first edit has to be read again
+            size_t keep = um.images.size() >= 4 ? 0 : 4 - um.images.size(), edited = messages_.size();
             for (size_t i = messages_.size(); i-- > 0;) {
                 auto& m = messages_[i];
                 if (m.images.empty()) continue;
@@ -1044,7 +1182,9 @@ void Agent::pushUser(const std::string& text) {
                 m.images.erase(m.images.begin(), m.images.begin() + (long)drop);
                 keep = 0;
                 m.content += "\n[" + std::to_string(drop) + " older image(s) dropped from context; read the file again to re-inspect]";
+                edited = i;
             }
+            unbindReplay(messages_, edited);
         }
     }
     messages_.push_back(std::move(um));
@@ -1839,10 +1979,11 @@ const char* kDoubleReconcileSystem =
 // Appended verbatim to both lenses when read-only evidence tools are
 // offered, so the tails stay divergent only in stance, never in surface.
 const char* kDoubleToolsPara =
-    "\nYou have read-only investigation tools: `read` for files, `bash` for single read-only commands "
-    "(ls, find, grep, git status/diff/log, ...). Use them to ground claims in evidence before concluding; "
-    "writes, edits, installs, and network use are unavailable. Proposed actions you did not verify must "
-    "say so.";
+    "\nThis pass is for investigation only: `read` for files, and `bash` for ONE simple read-only command "
+    "per call (ls, find, grep, rg, git status/diff/log/show, cat, head, tail, wc, diff, stat, du; no pipes, "
+    "redirection, lists or substitution). Use them to ground claims in evidence before concluding. Everything "
+    "else is refused in this pass: other tools, writes, edits, installs, network use. Proposed actions you did "
+    "not verify must say so.";
 
 // Evidence-loop bounds per first-pass stream: enough rounds to read a few
 // files and run a few searches, never an unbounded agent loop.
@@ -1965,13 +2106,13 @@ std::string Agent::runDoublePass() {
     if (contextUsed() + completionBudget() > contextMax()) return "";  // the loop reports the budget
     auto note = [&](const std::string& s) { if (opts_.onNotice) opts_.onNotice(s); };
     note("Double: 2× " + opts_.model.spec + " analyzing in parallel");
-    // Read-only evidence tools ride along only when the parent has a tool
-    // environment to clone; tool-less parents keep the context-only pass.
-    std::vector<ToolDef> evidenceTools;
+    // Evidence tools ride along only when the parent has a tool environment to
+    // clone; tool-less parents keep the context-only pass. The streams see the
+    // schemas of the main loop, so all of them read one cached conversation,
+    // and the runner refuses what this pass must not do.
     ToolEnv evidenceTmpl;
     bool hasEvidence = opts_.tools != nullptr;
     if (hasEvidence) {
-        evidenceTools = readOnlyToolDefs();
         evidenceTmpl = *opts_.tools;
         evidenceTmpl.readOnly = true;
         // sessionTmp stays: the child sandbox requires a scratch dir even
@@ -1988,15 +2129,12 @@ std::string Agent::runDoublePass() {
         evidenceTmpl.onEvent = nullptr;
         evidenceTmpl.onToolDone = nullptr;
     }
-    ChatRequest base;
-    base.model = opts_.model;  // same model, provider, and config for A, B, and reconcile
-    base.system = system_;     // frozen prefix: byte-identical for both streams
-    base.messages = messages_;
-    base.tools = evidenceTools;
+    // Same model, provider and config for A, B, and reconcile.
+    ChatRequest base = conversationRequest(opts_.model);
+    if (!hasEvidence) base.tools.clear();
     base.thinking = effectiveThinking();
     base.stream = true;
     base.maxTokens = std::max(512L, std::min(completionBudget(), 2048L));
-    base.sessionTag = orSessionId_;
     std::string tailText[2] = {kDoubleLensA, kDoubleLensB};
     if (hasEvidence) {
         tailText[0] += kDoubleToolsPara;
@@ -2068,10 +2206,15 @@ std::string Agent::runDoublePass() {
                 if (!hasEvidence) { settled = true; break; }  // never offered: never executed
                 if (final) break;
                 hist.push_back(ChatMessage{"assistant", chunk.empty() ? r.value.text : chunk, r.value.calls, ""});
-                size_t n = std::min(r.value.calls.size(), kDoubleBatchCap);
-                if (r.value.calls.size() > n) s.notes.push_back("tool batch capped");
-                for (size_t k = 0; k < n && s.toolCalls < kDoubleToolCalls; ++k) {
+                hist.back().replay = r.value.replay;  // some APIs reject a tool turn without its reasoning
+                if (r.value.calls.size() > kDoubleBatchCap) s.notes.push_back("tool batch capped");
+                for (size_t k = 0; k < r.value.calls.size(); ++k) {
                     const auto& tc = r.value.calls[k];
+                    if (k >= kDoubleBatchCap || s.toolCalls >= kDoubleToolCalls) {
+                        // Every call needs an answer, or the next request is malformed.
+                        hist.push_back(ChatMessage{"tool", "not executed: evidence budget spent", {}, tc.id});
+                        continue;
+                    }
                     ToolResult tr;
                     if (!tc.invalid.empty()) tr = {false, tc.invalid};
                     else if (tc.name == "read" || tc.name == "bash") tr = runTool(tenv, tc.name, tc.argsJson);
@@ -2158,6 +2301,9 @@ std::string Agent::runDoublePass() {
     workers[1].join();
     if (opts_.cancel && opts_.cancel->load()) return "cancelled";
     ++stats_.doubles;
+    // Billed like main-model work, but these prompts are not the conversation:
+    // its measured size stays what the last real request reported.
+    const long measured = stats_.lastPrompt;
     for (int i = 0; i < 2; ++i) {
         bool usageSeen = false;
         for (const auto& u : streams[i].usages) {
@@ -2174,6 +2320,7 @@ std::string Agent::runDoublePass() {
             note("Double " + std::string(i ? "B" : "A") + ": evidence (" +
                  std::to_string(streams[i].reads) + " reads, " + std::to_string(streams[i].bashes) + " commands)");
     }
+    stats_.lastPrompt = measured;
     // What the evidence passes already inspected (outputs are not carried
     // over): lets the main loop skip redundant exploration and re-read only
     // what it needs.
@@ -2257,6 +2404,7 @@ std::string Agent::runDoublePass() {
             req.thinking = doubleReconcileThinking(opts_.thinking);
             req.stream = true;
             req.maxTokens = std::max(256L, std::min(completionBudget(), 1024L));
+            req.reusePrefix = false;
             req.sessionTag = orSessionId_;
             ChatCallbacks cb;
             cb.cancel = &recoCancel;
@@ -2290,6 +2438,7 @@ std::string Agent::runDoublePass() {
         recordResponse(u, 0, &opts_.model);
     }
     if (!recoUsageSeen && reco.result.ok) recordResponse(reco.result.value, 0, &opts_.model);
+    stats_.lastPrompt = measured;
     stats_.genMs += reco.elapsedMs;
     for (const auto& n : reco.notes) note("Double reconcile: " + n);
     RouteMark recoRoute = checkDoubleRoute(reco.usages, reco.result, opts_.model.model);
@@ -2502,7 +2651,7 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
     std::string previousBatch;
     int repeats = 0;
     std::map<std::string, int> failures;
-    int emptyReplies = 0, lengthRetries = 0;
+    int emptyReplies = 0, lengthRetries = 0, overflows = 0;
     int progressAdvisories = 0, progressChecks = 0, lastProgressCheck = -6;
     int lastProgressRound = -1;
     bool stagnationNudged = false;
@@ -2528,6 +2677,10 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
             return "context budget exhausted; narrow the input, /compact, or use a larger context window";
 
         auto response = requestOnce();
+        if (!response.ok && isContextOverflow(response.error) && overflows < 2) {
+            ++overflows;
+            if (recoverFromOverflow(response.error)) continue;
+        }
         // Reasoning-only (empty) replies are a model quirk, not a verdict:
         // nudge twice, then give up with the provider's error.
         if (!response.ok && response.error.find("empty response") != std::string::npos && emptyReplies < 2) {

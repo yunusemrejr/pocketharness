@@ -81,11 +81,6 @@ struct ToolResult {
 // Schemas advertised to the provider (also used by /help and tests).
 std::vector<ToolDef> nativeToolDefs();
 
-// Schemas offered to /double first passes: read plus a read-only bash.
-// Not a sixth tool: the same two tools, advertised with their evidence
-// limits and enforced by ToolEnv::readOnly inside runTool.
-std::vector<ToolDef> readOnlyToolDefs();
-
 // Dispatch one tool call. argsJson must be a JSON object (tolerates "").
 ToolResult runTool(ToolEnv& env, const std::string& name, const std::string& argsJson);
 

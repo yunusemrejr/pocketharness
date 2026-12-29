@@ -380,13 +380,13 @@ void brainNoteQuirk(const std::string& modelKey, const std::string& quirk) {
     if (!qs.isArr()) qs = json::Array{};
     for (const auto& q : qs.asArr())
         if (q.asStr() == quirk) return;
-    // Mutually exclusive token parameter corrections replace one another.
-    if (quirk == "max_tokens" || quirk == "max_completion_tokens") {
-        auto& a = qs.asArr();
-        a.erase(std::remove_if(a.begin(), a.end(), [](const json::Value& q) {
-            return q.asStr() == "max_tokens" || q.asStr() == "max_completion_tokens";
-        }), a.end());
-    }
+    // One value per question: a newer answer replaces the older one.
+    auto question = [](const std::string& q) {
+        if (q == "max_tokens" || q == "max_completion_tokens") return std::string("token parameter");
+        if (q == "adaptive_thinking" || q == "budget_thinking") return std::string("thinking form");
+        return q.substr(0, q.find('='));
+    };
+    std::erase_if(qs.asArr(), [&](const json::Value& q) { return question(q.asStr()) == question(quirk); });
     qs.asArr().push_back(quirk);
     brainSaveLocked(brain);
 }
@@ -484,6 +484,34 @@ std::string effortsNamed(const std::string& e, const std::string& sent) {
     }
     return out;
 }
+
+// The output limit named by "max_tokens: 500000 > 128000, which is the maximum
+// ...", "supports at most 16384 completion tokens", "valid range is [1, 8192]":
+// the largest free-standing number below the one that was sent. 0 = none, or
+// the complaint is about prompt and reply together.
+long outputCapIn(const std::string& e, long sent) {
+    bool about = false;
+    for (const char* k : {"max_tokens", "max_completion_tokens", "max_output_tokens", "maxoutputtokens",
+                          "completion tokens", "output tokens"})
+        about |= e.find(k) != std::string::npos;
+    if (!about || e.find("context length") != std::string::npos || e.find("context_length") != std::string::npos) return 0;
+    auto at = [&](size_t i) { return i < e.size() ? (unsigned char)e[i] : (unsigned char)' '; };
+    long cap = 0;
+    for (size_t i = 0; i < e.size();) {
+        if (!isdigit(at(i))) { ++i; continue; }
+        const bool glued = i > 0 && (isalnum(at(i - 1)) || strchr("-._", e[i - 1]));  // a model id or date
+        long n = 0;
+        for (; isdigit(at(i)) || (at(i) == ',' && isdigit(at(i + 1)) && isdigit(at(i + 2)) && isdigit(at(i + 3))); ++i)
+            if (at(i) != ',') n = std::min(n * 10 + (at(i) - '0'), 1000000000L);
+        if (glued || isalpha(at(i)) || at(i) == '-' || at(i) == '_' || (at(i) == '.' && isdigit(at(i + 1)))) {
+            while (isalnum(at(i)) || at(i) == '-' || at(i) == '_' || (at(i) == '.' && isdigit(at(i + 1)))) ++i;
+            continue;
+        }
+        if (e.compare(i, 12, " (exclusive)") == 0) --n;
+        if (n >= 256 && n < sent) cap = std::max(cap, n);
+    }
+    return cap;
+}
 }  // namespace
 
 std::string quirkFromError(const std::string& err, const SentFeatures& sent) {
@@ -491,6 +519,7 @@ std::string quirkFromError(const std::string& err, const SentFeatures& sent) {
     std::string e = toLower(err);
     auto says = [&](const char* text) { return e.find(text) != std::string::npos; };
     if (says("stream_options")) return "no_stream_usage";
+    if (long cap = outputCapIn(e.substr(8), sent.maxTokens); cap > 0) return "max_output=" + std::to_string(cap);
     if (says("max_completion_tokens"))
         return sent.tokenParameter == "max_completion_tokens" ? "max_tokens" : "max_completion_tokens";
     if (sent.cacheMarks && says("cache_control")) return sent.cacheTtl && says("ttl") ? "no_cache_ttl" : "no_cache_marks";

@@ -23,6 +23,8 @@
 
 namespace pocket {
 
+std::string modelKey(const ResolvedModel& m) { return m.provider.name + ":" + m.model; }
+
 namespace {
 
 json::Value toolCallToOpenAi(const ToolCall& tc) {
@@ -47,7 +49,11 @@ bool signsToolCalls(const ResolvedModel& m) {
     return urlHostIs(m.provider.baseUrl, "googleapis.com") && toLower(m.model).find("gemini") != std::string::npos;
 }
 
-std::string modelKey(const ResolvedModel& m) { return m.provider.name + ":" + m.model; }
+// The reply budget, within what the model can produce at all.
+long outputBudget(const ChatRequest& req) {
+    const long most = req.model.options.maxOutput;
+    return most > 0 ? std::min(req.maxTokens, most) : req.maxTokens;
+}
 
 // Endpoints that cache only what a cache_control block marks. Claude works
 // that way everywhere, and OpenRouter documents it for Alibaba's Qwen too.
@@ -338,7 +344,7 @@ json::Value buildOpenAiBody(const ChatRequest& req, bool withSystem) {
     }
     b["stream"] = json::Value(req.stream);
     if (req.stream && opt.streamUsage) b["stream_options"] = json::Object{{"include_usage", true}};
-    b[opt.tokenParameter] = json::Value(req.maxTokens);
+    b[opt.tokenParameter] = json::Value(outputBudget(req));
     // Reasoning knob only when explicitly requested (compat with strict
     // servers). Where silence means "think at the default effort", "off" has
     // to be said: OpenRouter turns reasoning off or takes a mandatory
@@ -415,7 +421,8 @@ json::Value buildAnthropicBody(const ChatRequest& req) {
     const std::string self = modelKey(req.model);
     json::Object b;
     b["model"] = json::Value(req.model.model);
-    b["max_tokens"] = json::Value((double)req.maxTokens);
+    const long maxTokens = outputBudget(req);
+    b["max_tokens"] = json::Value((double)maxTokens);
     if (!req.system.empty()) {
         // Tools render before the system prompt, so this marker covers both. It
         // stays a hit when the conversation is compacted or a new one starts.
@@ -503,10 +510,10 @@ json::Value buildAnthropicBody(const ChatRequest& req) {
         std::string effort = req.thinking == "minimal" ? "low" : req.thinking;
         if (effort == "xhigh" && !claude.xhigh) effort = "high";
         b["output_config"] = json::Object{{"effort", wireEffort(opt, effort)}};
-    } else if (req.maxTokens > 1024) {
+    } else if (maxTokens > 1024) {
         long budget = req.thinking == "minimal" ? 1024 : req.thinking == "low" ? 2048 :
                       req.thinking == "medium" ? 8000 : req.thinking == "high" ? 16000 : 32000;
-        budget = std::min(budget, std::max(1024L, req.maxTokens * 3 / 4));
+        budget = std::min(budget, std::max(1024L, maxTokens * 3 / 4));
         b["thinking"] = json::Object{{"type", "enabled"}, {"budget_tokens", budget}};
     }
     return finishBody(std::move(b), opt);
@@ -1563,6 +1570,7 @@ bool applyQuirk(ModelOptions& o, const std::string& quirk) {
     if (quirk == "no_cache_ttl") return set(o.cacheTtl, S());
     if (quirk == "max_tokens" || quirk == "max_completion_tokens") return set(o.tokenParameter, quirk);
     if (startsWith(quirk, "efforts=")) return set(o.efforts, quirk.substr(8));
+    if (startsWith(quirk, "max_output=")) return set(o.maxOutput, atol(quirk.c_str() + 11));
     return false;
 }
 
@@ -1575,6 +1583,7 @@ SentFeatures sentFeatures(const ChatRequest& req) {
                                                                                        : buildAnthropicBody(req);
     SentFeatures s;
     if (b.has("max_completion_tokens")) s.tokenParameter = "max_completion_tokens";
+    s.maxTokens = b.at(s.tokenParameter).asInt(0);
     s.effort = b.at("reasoning_effort").asStr() + b.at("reasoning").at("effort").asStr() + b.at("output_config").at("effort").asStr();
     s.thinking = b.at("thinking").at("type").asStr();
     s.reasoning = !s.effort.empty() || !s.thinking.empty() || b.has("reasoning");

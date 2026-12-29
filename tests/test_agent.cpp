@@ -2805,8 +2805,17 @@ TEST(agent_Double_ReadOnly_Evidence_Tools) {
     CHECK(agent.runTurn("fix the bug").empty());
     CHECK_EQ(probe.dualA.size(), (size_t)2);  // evidence round + conclusion
     CHECK_EQ(probe.dualB.size(), (size_t)2);
-    CHECK(!probe.dualA[0].tools.empty());  // read-only defs offered, full tools never
-    CHECK_EQ(probe.dualA[0].tools.size(), (size_t)2);
+    // Both streams extend the conversation the main loop continues: same
+    // tools, system prompt, effort and messages, so one cached prefix serves all.
+    for (const auto* dual : {&probe.dualA[0], &probe.dualB[0]}) {
+        const ChatRequest& main = probe.mains[0];
+        CHECK_EQ(dual->tools.size(), main.tools.size());
+        for (size_t i = 0; i < main.tools.size(); ++i)
+            CHECK(dual->tools[i].name == main.tools[i].name && dual->tools[i].paramsJson == main.tools[i].paramsJson &&
+                  dual->tools[i].description == main.tools[i].description);
+        CHECK(dual->system == main.system && dual->thinking == main.thinking && dual->sessionTag == main.sessionTag);
+        for (size_t i = 0; i + 1 < dual->messages.size(); ++i) CHECK_EQ(dual->messages[i].content, main.messages[i].content);
+    }
     CHECK(probe.sawEvidenceA);  // the follow-up carried the real file bytes
     CHECK(probe.sawEvidenceB);  // ... and the real directory listing
     std::string notes;
@@ -4107,5 +4116,368 @@ TEST(agent_Caveated_Lgtm_Is_An_Objection) {
     bool relayed = false;
     for (const auto& m : agent.messages()) relayed = relayed || m.content.find("review council found problems") != std::string::npos;
     CHECK(relayed);
+    return "";
+}
+
+// --- Prompt cache: what one conversation leaves for the next request ---
+
+namespace {
+// A scripted provider that reports usage the way a caching one does.
+struct CacheScript {
+    std::vector<ChatRequest> seen;
+    std::function<void(size_t n, const ChatRequest&, ChatResponse&)> reply;
+    Result<ChatResponse> operator()(const ChatRequest& req, const ChatCallbacks&) {
+        seen.push_back(req);
+        ChatResponse r;
+        reply(seen.size(), req, r);
+        if (!r.error.empty()) return Result<ChatResponse>::Err(r.error);
+        return Result<ChatResponse>::Ok(r);
+    }
+};
+void used(ChatResponse& r, long prompt, long hit) {
+    r.inTokens = prompt;
+    r.outTokens = 10;
+    r.cacheHit = hit;
+    r.cacheMiss = prompt - hit;
+}
+bool samePrefix(const ChatRequest& longer, const ChatRequest& shorter) {
+    if (longer.system != shorter.system || longer.tools.size() != shorter.tools.size() ||
+        longer.messages.size() < shorter.messages.size()) return false;
+    for (size_t i = 0; i < shorter.tools.size(); ++i)
+        if (longer.tools[i].name != shorter.tools[i].name || longer.tools[i].paramsJson != shorter.tools[i].paramsJson) return false;
+    for (size_t i = 0; i < shorter.messages.size(); ++i)
+        if (longer.messages[i].role != shorter.messages[i].role || longer.messages[i].content != shorter.messages[i].content ||
+            json::stringify(longer.messages[i].replay) != json::stringify(shorter.messages[i].replay)) return false;
+    return true;
+}
+}  // namespace
+
+TEST(agent_Compaction_Reads_The_Log_From_A_Warm_Cache) {
+    // 0: warm cache. 1: cold cache. 2: warm, but the model calls a tool
+    // instead of summarizing. 3: warm, but the user picked a fast summarizer.
+    for (int mode = 0; mode < 4; ++mode) {
+        CacheScript script;
+        script.reply = [&](size_t, const ChatRequest& req, ChatResponse& r) {
+            const std::string& last = req.messages.back().content;
+            used(r, 30000, mode == 1 ? 0 : 29000);
+            r.text = "answer";
+            if (last.find("Summarize the work log") == std::string::npos) return;
+            r.text = req.messages.size() > 1 ? "SUMMARY-IN-PLACE" : "SUMMARY-SEPARATE";
+            if (mode == 2 && req.messages.size() > 1) r.calls = {{"c1", "bash", "{\"command\":\"ls\"}"}};
+        };
+        AgentOpts opts;
+        opts.model = resolveModel(defaultConfig(), "glm").value;
+        opts.model.context = 200000;
+        opts.workingContextTokens = 0;
+        if (mode == 3) opts.fast = {resolveModel(defaultConfig(), "deepseek").value};
+        opts.request = std::ref(script);
+        Agent agent(opts);
+        for (int i = 0; i < 7; ++i) CHECK(agent.runTurn("question " + std::to_string(i)).empty());
+        const size_t before = script.seen.size();
+        const ChatRequest last = script.seen.back();
+        CHECK(agent.compactNow().empty());
+        const ChatRequest& ask = script.seen[before];
+        if (mode == 0 || mode == 2) {
+            CHECK(samePrefix(ask, last) && ask.thinking == last.thinking && ask.maxTokens == last.maxTokens);
+            CHECK_EQ(ask.messages.size(), last.messages.size() + 2);  // the last answer and the request to summarize
+            CHECK(ask.reusePrefix);
+        } else {
+            CHECK_EQ(ask.messages.size(), (size_t)1);
+            CHECK(ask.tools.empty() && !ask.reusePrefix);  // one-off: not worth a cache write
+            CHECK_EQ(ask.model.spec, mode == 3 ? opts.fast[0].spec : opts.model.spec);
+        }
+        CHECK_EQ(script.seen.size(), before + (mode == 2 ? 2 : 1));
+        CHECK(agent.messages()[0].content.find(mode == 0 ? "SUMMARY-IN-PLACE" : "SUMMARY-SEPARATE") != std::string::npos);
+        CHECK_EQ(agent.messageCount(), (size_t)9);  // summary plus the usual tail
+        CHECK(agent.stats().inTokens == 30000 * (long)script.seen.size());  // every attempt is billed
+    }
+    return "";
+}
+
+TEST(agent_Effort_Is_Not_Lowered_On_A_Warm_Effort_Keyed_Cache) {
+    std::string home = makeTempDir("pocket-effort-pin");
+    HomeGuard guard(home);
+    DoubleTools tools;
+    CHECK(tools.ok && boxWrite(tools.auth, "note.txt", "evidence for the next step", 0644).ok);
+    // The same work on a model that files its cache under the effort, on one
+    // that does not, and on the first while the conversation is still short.
+    struct Case { std::string spec; long prompt; std::string expected; };
+    for (const Case& c : {Case{"openai:gpt-5.5", 20000, "medium"}, Case{"glm", 20000, "low"}, Case{"openai:gpt-5.5", 3000, "low"}}) {
+        CacheScript script;
+        script.reply = [&](size_t n, const ChatRequest&, ChatResponse& r) {
+            used(r, c.prompt + (long)n * 100, n == 1 ? 0 : c.prompt);
+            if (n == 1) r.calls = {{"w1", "write", R"({"path":"out.txt","content":"changed )" + c.spec + std::to_string(c.prompt) + "\"}"}};
+            else if (n == 2) r.calls = {{"r2", "read", R"({"path":"note.txt"})"}};
+            else r.text = "Finished.";
+        };
+        AgentOpts opts;
+        opts.model = resolveModel(defaultConfig(), c.spec).value;
+        opts.thinking = "adaptive";
+        opts.tools = &tools.env;
+        opts.request = std::ref(script);
+        Agent agent(opts);
+        (void)agent.runTurn("say hello");
+        CHECK(script.seen.size() >= 3);
+        CHECK_EQ(script.seen[1].thinking, std::string("medium"));  // work was changed: going up is always allowed
+        CHECK_EQ(script.seen[2].thinking, c.expected);             // plain reading would be "low"
+    }
+    rmRf(home);
+    return "";
+}
+
+TEST(agent_Learns_That_Effort_Keys_The_Cache) {
+    // "glm" is not documented either way. One provider loses the cached prefix
+    // with every new level, the other never does.
+    for (bool keyed : {true, false}) {
+        std::string home = makeTempDir("pocket-effort-learn");
+        HomeGuard guard(home);
+        DoubleTools tools;
+        CHECK(tools.ok && boxWrite(tools.auth, "note.txt", "evidence", 0644).ok);
+        std::map<std::string, long> cached;  // per level: how much of the conversation it has seen
+        long prompt = 20000;
+        CacheScript script;
+        script.reply = [&](size_t n, const ChatRequest& req, ChatResponse& r) {
+            long& have = cached[keyed ? req.thinking : "any"];
+            used(r, prompt += 1000, have);
+            have = prompt;
+            if (n % 6 == 0) r.text = "Finished.";
+            else if (n % 6 == 3) r.calls = {{"w" + std::to_string(n), "write", R"({"path":"out.txt","content":")" + std::to_string(n) + "\"}"}};
+            else r.calls = {{"r" + std::to_string(n), "read", R"({"path":"note.txt","offset":)" + std::to_string(n) + "}"}};
+        };
+        AgentOpts opts;
+        opts.model = resolveModel(defaultConfig(), "glm").value;
+        opts.thinking = "adaptive";
+        opts.tools = &tools.env;
+        opts.request = std::ref(script);
+        CHECK(!effortKeysCache(opts.model));
+        Agent agent(opts);
+        for (int i = 0; i < 4; ++i) (void)agent.runTurn("say hello " + std::to_string(i));
+        CHECK_EQ(effortKeysCache(opts.model), keyed);
+        rmRf(home);
+    }
+    return "";
+}
+
+TEST(agent_Simple_Work_Stays_On_A_Warm_Main_Model) {
+    std::string home = makeTempDir("pocket-warm-route");
+    HomeGuard guard(home);
+    // Prices per million tokens: main input, main cached, fast input.
+    struct Case { double in, cached, fast; long prompt, hit; bool stays; };
+    for (const Case& c : {Case{3, 0.3, 1, 40000, 39000, true}, Case{3, 0.3, 0.1, 40000, 39000, false},
+                          Case{-1, -1, -1, 40000, 39000, true}, Case{3, 0.3, 1, 40000, 0, false}, Case{3, 0.3, 1, 9000, 8900, false}}) {
+        CacheScript script;
+        script.reply = [&](size_t, const ChatRequest&, ChatResponse& r) {
+            used(r, c.prompt, c.hit);
+            r.text = "Hello.";
+        };
+        AgentOpts opts;
+        opts.model = resolveModel(defaultConfig(), "glm").value;
+        opts.model.options.inPrice = c.in;
+        opts.model.options.cacheReadPrice = c.cached;
+        opts.fast = {resolveModel(defaultConfig(), "deepseek").value};
+        opts.fast[0].options.inPrice = c.fast;
+        opts.thinking = "adaptive";
+        opts.adaptiveModel = true;
+        opts.request = std::ref(script);
+        Agent agent(opts);
+        CHECK(agent.runTurn("Refactor the authentication architecture across all services and migrate the database").empty());
+        CHECK_EQ(script.seen.back().model.spec, opts.model.spec);
+        CHECK(agent.runTurn("say hello").empty());
+        CHECK_EQ(script.seen.back().model.spec, c.stays ? opts.model.spec : opts.fast[0].spec);
+    }
+    rmRf(home);
+    return "";
+}
+
+TEST(agent_Context_Overflow_Is_Compacted_Not_Rerouted) {
+    std::string home = makeTempDir("pocket-overflow");
+    HomeGuard guard(home);
+    CacheScript script;
+    int rejected = 0;
+    script.reply = [&](size_t, const ChatRequest& req, ChatResponse& r) {
+        if (req.messages.back().content.find("Summarize the work log") != std::string::npos) { r.text = "SUMMARY"; return; }
+        if (req.messages.size() > 12) {
+            ++rejected;
+            r.error = "HTTP 400: This model's maximum context length is 32768 tokens. However, your messages resulted in 40000 tokens.";
+            return;
+        }
+        r.text = "answer";
+    };
+    AgentOpts opts;
+    opts.model = resolveModel(defaultConfig(), "glm").value;
+    opts.model.context = 200000;  // what the config believes
+    opts.fallback = {resolveModel(defaultConfig(), "deepseek").value};
+    opts.request = std::ref(script);
+    std::string notices;
+    opts.onNotice = [&](const std::string& n) { notices += n + "\n"; };
+    Agent agent(opts);
+    for (int i = 0; i < 7; ++i) CHECK(agent.runTurn("question " + std::to_string(i)).empty());
+    CHECK_EQ(rejected, 1);
+    CHECK_EQ(agent.stats().compactions, 1);
+    CHECK_EQ(agent.stats().fallbacks, 0);
+    CHECK_EQ(agent.contextMax(), 32768L);  // believed for the rest of the session
+    CHECK(notices.find("holds about 32768 tokens") != std::string::npos);
+    for (const auto& req : script.seen) CHECK_EQ(req.model.spec, opts.model.spec);
+    // Nothing left to shorten: the provider's words reach the user, once.
+    AgentOpts tiny = opts;
+    tiny.fallback.clear();
+    int asked = 0;
+    tiny.request = [&](const ChatRequest&, const ChatCallbacks&) {
+        ++asked;
+        return Result<ChatResponse>::Err("HTTP 400: prompt is too long: 208310 tokens > 200000 maximum");
+    };
+    Agent hopeless(tiny);
+    CHECK(hopeless.runTurn("one huge question").find("prompt is too long") != std::string::npos);
+    CHECK_EQ(asked, 1);
+    rmRf(home);
+    return "";
+}
+
+TEST(agent_Compaction_Shortens_The_Tail_On_A_Small_Window) {
+    CacheScript script;
+    script.reply = [&](size_t, const ChatRequest&, ChatResponse& r) { r.text = "answer"; };
+    AgentOpts opts;
+    opts.model = resolveModel(defaultConfig(), "glm").value;
+    opts.request = std::ref(script);
+    Agent agent(opts);
+    for (int i = 0; i < 6; ++i) CHECK(agent.runTurn(std::to_string(i) + std::string(9000, 'x')).empty());
+    AgentOpts small = opts;
+    small.model.context = 16000;  // eight messages of this size would fill most of it
+    agent.setModel(small.model, "off");
+    CHECK(agent.compactNow().empty());
+    CHECK(agent.messageCount() < 9);
+    CHECK(agent.contextUsed() < 16000);
+    CHECK(agent.messages().back().content == "answer");
+    return "";
+}
+
+TEST(agent_Bound_Reasoning_Is_Dropped_When_History_Changes) {
+    std::string home = makeTempDir("pocket-bound");
+    HomeGuard guard(home);
+    // Newer Claude models tie their thinking to the exact conversation; an
+    // edited one would be refused. Older ones and other vendors keep theirs.
+    for (const auto& [spec, bound] : std::vector<std::pair<std::string, bool>>{
+             {"anthropic:claude-opus-5-6", true}, {"anthropic:claude-opus-4-6", false}, {"glm", false}}) {
+        auto id = sessionCreate();
+        CHECK(id.ok);
+        AgentOpts opts;
+        opts.sessionId = id.value;
+        opts.model = resolveModel(defaultConfig(), spec).value;
+        CacheScript script;
+        script.reply = [&](size_t n, const ChatRequest& req, ChatResponse& r) {
+            r.text = req.stream ? "answer" : "summary";
+            r.replay = json::Object{{"model", modelKey(opts.model)},
+                {"thinking", json::Array{json::Object{{"type", "thinking"}, {"signature", "sig" + std::to_string(n)}}}}};
+        };
+        opts.request = std::ref(script);
+        Agent agent(opts);
+        for (int i = 0; i < 7; ++i) CHECK(agent.runTurn("question " + std::to_string(i)).empty());
+        // Untouched history keeps every block, also after a restart.
+        Agent same(opts);
+        CHECK(same.restore(id.value).ok);
+        for (const Agent* a : {&agent, &same})
+            for (const auto& m : a->messages()) CHECK_EQ(m.replay.has("thinking"), m.role == "assistant");
+        CHECK(agent.compactNow().empty());
+        CHECK(agent.runTurn("after the summary").empty());
+        Agent resumed(opts);
+        CHECK(resumed.restore(id.value).ok);
+        for (const Agent* a : {&agent, &resumed}) {
+            const auto& all = a->messages();
+            for (size_t i = 0; i < all.size(); ++i)
+                if (all[i].role == "assistant") CHECK_EQ(all[i].replay.has("thinking"), !bound || i + 1 == all.size());
+        }
+    }
+    rmRf(home);
+    return "";
+}
+
+TEST(agent_Rejected_Reasoning_Is_Not_Offered_Again) {
+    CacheScript script;
+    AgentOpts opts;
+    opts.model = resolveModel(defaultConfig(), "anthropic:claude-opus-4-6").value;
+    script.reply = [&](size_t n, const ChatRequest&, ChatResponse& r) {
+        r.text = "answer";
+        r.replay = json::Object{{"model", modelKey(opts.model)}, {"thinking", json::Array{json::Object{{"signature", "s"}}}}};
+        r.replayDropped = n == 2;  // the transport had to resend without the stored blocks
+    };
+    opts.request = std::ref(script);
+    Agent agent(opts);
+    for (int i = 0; i < 3; ++i) CHECK(agent.runTurn("question " + std::to_string(i)).empty());
+    CHECK(script.seen[1].messages[1].replay.has("thinking"));
+    CHECK(!script.seen[2].messages[1].replay.has("thinking"));
+    CHECK(script.seen[2].messages[3].replay.has("thinking"));  // made after the refusal, so it is good
+    return "";
+}
+
+TEST(agent_Double_Answers_Every_Call_And_Keeps_Its_Reasoning) {
+    std::string home = makeTempDir("pocket-double-batch");
+    HomeGuard guard(home);
+    DoubleTools tools;
+    CHECK(tools.ok && boxWrite(tools.auth, "note.txt", "evidence", 0644).ok);
+    std::mutex mu;
+    std::string invalid;
+    bool followed = false, reasoned = true;
+    long measured = 0;
+    Agent* self = nullptr;
+    AgentOpts opts;
+    opts.model = resolveModel(defaultConfig(), "glm").value;
+    opts.tools = &tools.env;
+    opts.request = [&](const ChatRequest& req, const ChatCallbacks& cb) {
+        std::lock_guard<std::mutex> lock(mu);
+        ChatResponse r;
+        std::string bad = validateHistory(req.messages);
+        if (!bad.empty()) invalid = bad;
+        if (isDoubleReconcile(req)) { r.text = "PLAN"; used(r, 300, 0); }
+        else if (isDoubleA(req) || isDoubleB(req)) {
+            used(r, 9000, 0);
+            if (req.messages.back().role == "tool") {
+                followed = true;
+                for (const auto& m : req.messages)
+                    if (!m.toolCalls.empty()) reasoned &= m.replay.at("reasoning_content").asStr() == "why";
+                r.text = "ANALYSIS";
+            } else {
+                for (int i = 0; i < 20; ++i) r.calls.push_back({"c" + std::to_string(i), "read", R"({"path":"note.txt"})"});
+                r.replay = json::Object{{"reasoning_content", "why"}};
+            }
+        } else {
+            if (self) measured = self->stats().lastPrompt;
+            r.text = "Finished.";
+            used(r, 5000, 0);
+        }
+        if (cb.onUsage) cb.onUsage(r);
+        return Result<ChatResponse>::Ok(r);
+    };
+    Agent agent(opts);
+    CHECK(agent.runTurn("first").empty());
+    CHECK(agent.setDouble(true).empty());
+    self = &agent;
+    CHECK(agent.runTurn("fix the bug").empty());
+    CHECK(followed && reasoned);
+    CHECK_EQ(invalid, std::string());
+    // The conversation is as long as its own last request said, not as the
+    // short reconciliation prompt that ran in between.
+    CHECK_EQ(measured, 5000L);
+    rmRf(home);
+    return "";
+}
+
+TEST(agent_Output_Budget_Stops_At_The_Models_Limit) {
+    CacheScript script;
+    script.reply = [&](size_t n, const ChatRequest&, ChatResponse& r) {
+        if (n < 4) r.error = "output limit reached (no tools executed)";
+        else r.text = "Finished.";
+    };
+    AgentOpts opts;
+    opts.model = resolveModel(defaultConfig(), "glm").value;
+    opts.model.context = 1000000;
+    opts.model.options.maxTokens = 8192;
+    opts.model.options.maxOutput = 20000;
+    opts.request = std::ref(script);
+    Agent agent(opts);
+    CHECK(agent.runTurn("write it").empty());
+    CHECK_EQ(script.seen[0].maxTokens, 8192L);
+    CHECK_EQ(script.seen[1].maxTokens, 16384L);
+    CHECK_EQ(script.seen[2].maxTokens, 20000L);
+    CHECK_EQ(script.seen[3].maxTokens, 20000L);
     return "";
 }
