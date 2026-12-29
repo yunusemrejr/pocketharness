@@ -357,8 +357,10 @@ json::Value brainLocked() {
     return brain;
 }
 
+// Written after every request, and cheap to learn again after a power cut:
+// not worth waiting for the disk.
 void brainSaveLocked(const json::Value& brain) {
-    (void)atomicWriteFile(brainPath(), json::stringify(brain, true), 0600);
+    (void)atomicWriteFile(brainPath(), json::stringify(brain, true), 0600, false);
 }
 
 }  // namespace

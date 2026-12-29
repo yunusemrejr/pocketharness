@@ -628,9 +628,14 @@ VoidResult sessionSaveMeta(const std::string& id, const SessionMeta& m) {
     o["roles"] = json::Value(std::move(roles));
     std::string data = json::stringify(json::Value(o), true) + "\n";
     if (data.size() > kMaxMetaBytes) return VoidResult::Err("session metadata exceeds 1 MiB");
-    auto saved = atomicWriteFile(sessionDir() + "/" + id + ".meta.json", data, 0600);
+    const std::string path = sessionDir() + "/" + id + ".meta.json";
+    const auto old = readFileBounded(path, kMaxMetaBytes);
+    if (old.ok && old.value == data) return VoidResult::Ok();
+    auto saved = atomicWriteFile(path, data, 0600);
     if (!saved.ok) return saved;
-    if (!syncDir(sessionDir())) return VoidResult::Err("cannot persist session metadata directory");
+    // A new name must be made durable. Replacing a file leaves either version
+    // whole after a power cut, so that need not cost a second disk flush.
+    if (!old.ok && !syncDir(sessionDir())) return VoidResult::Err("cannot persist session metadata directory");
     return VoidResult::Ok();
 }
 

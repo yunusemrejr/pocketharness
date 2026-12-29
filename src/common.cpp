@@ -192,9 +192,9 @@ VoidResult writeNewFile(const std::string& path, std::string_view data, mode_t m
     return r.ok ? r : VoidResult::Err(r.error + " for " + path);
 }
 
-VoidResult atomicWriteFile(const std::string& path, const std::string& data, mode_t mode) {
+VoidResult atomicWriteFile(const std::string& path, const std::string& data, mode_t mode, bool durable) {
     std::string tmp = path + ".tmp." + randHex(4);
-    auto r = createAndFill(tmp, data, mode, true);
+    auto r = createAndFill(tmp, data, mode, durable);
     if (!r.ok) return VoidResult::Err(r.error + " for " + path);
     if (rename(tmp.c_str(), path.c_str()) != 0) {
         unlink(tmp.c_str());

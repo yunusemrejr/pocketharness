@@ -65,8 +65,9 @@ std::string expandHome(std::string_view path);
 // Read an entire file (bounded). Error if larger than maxBytes.
 Result<std::string> readFileBounded(const std::string& path, size_t maxBytes);
 
-// Write data atomically: tmp file in same directory + rename + fsync.
-VoidResult atomicWriteFile(const std::string& path, const std::string& data, mode_t mode = 0644);
+// Write data atomically: tmp file in same directory + fsync + rename. Without
+// `durable` it skips the fsync: a power cut may then leave an empty file.
+VoidResult atomicWriteFile(const std::string& path, const std::string& data, mode_t mode = 0644, bool durable = true);
 
 // Create `path` (which must not exist) and write it. No fsync, no rename: for
 // scratch files another process reads once and that mean nothing after a crash.

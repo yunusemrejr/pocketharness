@@ -463,3 +463,28 @@ TEST(session_Outcome_Summary_Is_Bounded_And_Legacy_Compatible) {
     rmRf(home);
     return "";
 }
+
+TEST(session_Unchanged_Metadata_Is_Not_Written_Again) {
+    std::string dir = makeTempDir("pocket-meta-write");
+    HomeGuard hg(dir);
+    auto id = sessionCreate();
+    CHECK(id.ok);
+    SessionMeta m;
+    m.systemPrompt = "frozen";
+    m.turns = 1;
+    CHECK(sessionSaveMeta(id.value, m).ok);
+    auto inode = [&] {
+        struct stat st{};
+        return stat((sessionDir() + "/" + id.value + ".meta.json").c_str(), &st) == 0 ? st.st_ino : 0;
+    };
+    const auto first = inode();
+    CHECK(first != 0);
+    CHECK(sessionSaveMeta(id.value, m).ok);
+    CHECK(inode() == first);
+    m.turns = 2;
+    CHECK(sessionSaveMeta(id.value, m).ok);
+    CHECK_EQ(sessionLoadMeta(id.value).value.turns, 2L);
+    CHECK_EQ(sessionLoadMeta(id.value).value.systemPrompt, std::string("frozen"));
+    rmRf(dir);
+    return "";
+}

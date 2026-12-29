@@ -267,8 +267,4 @@ void catalogApplyFrom(const Config& cfg, const std::vector<CatalogModel>& all, R
     if (live > 0) m.context = live;
 }
 
-void catalogApply(const Config& cfg, ResolvedModel& m, std::atomic<bool>* cancel) {
-    catalogApplyFrom(cfg, catalogLoad(cfg), m, cancel);
-}
-
 }  // namespace pocket

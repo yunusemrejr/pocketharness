@@ -44,10 +44,8 @@ std::string catalogLabel(const CatalogModel& m);
 
 // Refine a resolved model from the catalog: live context and prices (unless
 // set in config) and reasoning=none when the provider says it can't think.
-void catalogApply(const Config& cfg, ResolvedModel& m, std::atomic<bool>* cancel = nullptr);
-// Same, against an already-loaded catalog. Assigning a council re-reads and
-// re-parses the whole cache per model without this.
+// Takes the loaded catalog, so that a council does not parse it once per model.
 void catalogApplyFrom(const Config& cfg, const std::vector<CatalogModel>& all, ResolvedModel& m,
-                      std::atomic<bool>* cancel);
+                      std::atomic<bool>* cancel = nullptr);
 
 }  // namespace pocket

@@ -594,7 +594,8 @@ int pocketMain(int argc, char** argv) {
     if (!parentSaved.ok) { fprintf(stderr, "pocket: %s\n", parentSaved.error.c_str()); return 1; }
 
     // Catalog: live window/reasoning/prices; daily background refresh.
-    catalogApply(cfg, model);
+    const auto catalog = catalogLoad(cfg);
+    catalogApplyFrom(cfg, catalog, model);
     if (depth == 0) catalogRefreshIfStale(cfg);
 
     // Stage this binary on the sandbox PATH: `pocket kit` and recursive
@@ -630,7 +631,7 @@ int pocketMain(int argc, char** argv) {
                 if (trim(one).empty()) continue;
                 auto r = resolveModel(cfg, trim(one));
                 if (!r.ok) { fprintf(stderr, "pocket: role %s: %s\n", name.c_str(), r.error.c_str()); continue; }
-                catalogApply(cfg, r.value);
+                catalogApplyFrom(cfg, catalog, r.value);
                 out.push_back(r.value);
             }
         }
