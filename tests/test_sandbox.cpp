@@ -2,7 +2,13 @@
 // NO_NEW_PRIVS, seccomp-net. The high-value security suite.
 #include "mini.h"
 
+#include <signal.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+
+#include <functional>
 
 #include "../src/process.h"
 #include "../src/sandbox.h"
@@ -461,6 +467,38 @@ TEST(sandbox_Child_Net_Denied) {
     CHECK(r.out.find("RES-INET-BLOCKED") != std::string::npos);
     CHECK(r.out.find("RES-UNIX-OK") != std::string::npos);  // unix sockets fine
     rmRf(tmp);
+    return "";
+}
+
+TEST(sandbox_Net_Denial_Has_No_Side_Doors) {
+    if (!sandboxCaps().seccompNet) return "";
+    // Runs one probe in a confined child; its exit code is the errno, 0 = worked.
+    auto confined = [](std::function<long()> probe) {
+        std::string ws = makeTempDir("pocket-netdoor");
+        pid_t pid = fork();
+        if (pid == 0) {
+            Authority auth;
+            ChildSpec spec;
+            spec.auth = &auth;
+            spec.workspace = spec.sessionTmp = ws;
+            childEnterSandbox(spec);
+            errno = 0;
+            _exit(probe() >= 0 ? 0 : errno);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        rmRf(ws);
+        return WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status);
+    };
+    CHECK_EQ(confined([] { return socket(AF_UNIX, SOCK_STREAM, 0); }), 0);
+    CHECK_EQ(confined([] { return socket(AF_NETLINK, SOCK_RAW, 0); }), 0);
+    CHECK_EQ(confined([] { return socket(AF_INET, SOCK_DGRAM, 0); }), ECONNREFUSED);
+    CHECK_EQ(confined([] { return socket(43 /* SMC: TCP under another name */, SOCK_STREAM, 0); }), ECONNREFUSED);
+    CHECK_EQ(confined([] { return socket(AF_VSOCK, SOCK_STREAM, 0); }), ECONNREFUSED);
+    CHECK_EQ(confined([] { return syscall(425 /* io_uring_setup */, 1, nullptr); }), ENOSYS);
+#ifdef __x86_64__
+    CHECK_EQ(confined([] { return syscall(0x40000000 | 41 /* x32 socket */, AF_INET, SOCK_STREAM, 0); }), -SIGSYS);
+#endif
     return "";
 }
 

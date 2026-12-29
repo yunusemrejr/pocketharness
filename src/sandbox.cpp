@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
 #include <set>
 
@@ -810,10 +811,9 @@ int landlockConfine(const ChildSpec& spec, uint64_t* handledOut) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// seccomp: deny AF_INET/AF_INET6 socket() with ECONNREFUSED (unprivileged,
-// needs only NO_NEW_PRIVS). Foreign-arch syscalls KILL the process: a
-// 32-bit ABI must never slip past the filter unconfined. AF_UNIX and
-// everything else is untouched.
+// seccomp: refuse every socket() that is not local with ECONNREFUSED
+// (unprivileged, needs only NO_NEW_PRIVS). Foreign-arch syscalls KILL the
+// process: a 32-bit ABI must never slip past the filter unconfined.
 // ---------------------------------------------------------------------------
 #ifdef __has_include
 #if __has_include(<linux/seccomp.h>)
@@ -841,10 +841,10 @@ int landlockConfine(const ChildSpec& spec, uint64_t* handledOut) {
 #endif
 #endif
 #ifndef AUDIT_ARCH_X86_64
-#define AUDIT_ARCH_X86_64 62
+#define AUDIT_ARCH_X86_64 0xC000003E
 #endif
 #ifndef AUDIT_ARCH_AARCH64
-#define AUDIT_ARCH_AARCH64 183
+#define AUDIT_ARCH_AARCH64 0xC00000B7
 #endif
 #include <sys/socket.h>
 
@@ -871,48 +871,41 @@ int loadSeccomp(struct sock_filter* f, size_t n) {
     return 0;
 }
 
-
+// Only local sockets pass, so a family that reaches the network under another
+// name (SMC, vsock, ...) needs no entry. Two ways around socket(2) are closed
+// as well: the x32 ABI, which reports the x86-64 arch but numbers its calls
+// from 0x40000000, and io_uring, which opens sockets without that system call
+// (ENOSYS is what programs already fall back on).
 int seccompDenyInet() {
 #if defined(__x86_64__)
-    const uint32_t kArch = AUDIT_ARCH_X86_64;
-    const int kSockNr = 41;  // __NR_socket
+    const uint32_t kArch = AUDIT_ARCH_X86_64, kSocket = 41;
 #elif defined(__aarch64__)
-    const uint32_t kArch = AUDIT_ARCH_AARCH64;
-    const int kSockNr = 198;
+    const uint32_t kArch = AUDIT_ARCH_AARCH64, kSocket = 198;
 #else
     return 1;  // unknown arch: report unsupported
 #endif
-    // Layout 0..9: foreign arch -> KILL (never silently unconfined);
-    // native socket(AF_INET/AF_INET6) -> ECONNREFUSED; else ALLOW.
-    struct sock_filter f[] = {
-        // A = arch
-        {(uint16_t)(BPF_LD | BPF_W | BPF_ABS), 0, 0, (uint32_t)__builtin_offsetof(SeccompData, arch)},
-        // if A == kArch -> next, else KILL
-        {(uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 0, 0, kArch},
-        // A = syscall nr
-        {(uint16_t)(BPF_LD | BPF_W | BPF_ABS), 0, 0, (uint32_t)__builtin_offsetof(SeccompData, nr)},
-        // if nr == socket -> next, else ALLOW
-        {(uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 0, 0, (uint32_t)kSockNr},
-        // A = family (arg0, low 32 bits)
-        {(uint16_t)(BPF_LD | BPF_W | BPF_ABS), 0, 0,
-         (uint32_t)__builtin_offsetof(SeccompData, args)},
-        // if family == AF_INET -> DENY, else next
-        {(uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 0, 0, (uint32_t)AF_INET},
-        // if family == AF_INET6 -> DENY, else ALLOW
-        {(uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 0, 0, (uint32_t)AF_INET6},
-        {(uint16_t)(BPF_RET | BPF_K), 0, 0,
-         (uint32_t)(SECCOMP_RET_ERRNO | (ECONNREFUSED & 0xffff))},  // DENY
-        {(uint16_t)(BPF_RET | BPF_K), 0, 0, (uint32_t)SECCOMP_RET_ALLOW},  // ALLOW
-        {(uint16_t)(BPF_RET | BPF_K), 0, 0, (uint32_t)SECCOMP_RET_KILL_PROCESS},  // KILL
+    const uint32_t kIoUringSetup = 425;  // the same number everywhere
+    enum { kDeny = 9, kAllow, kNoSys, kKill };  // where the verdicts sit below
+    auto load = [](size_t field) { return sock_filter{BPF_LD | BPF_W | BPF_ABS, 0, 0, (uint32_t)field}; };
+    auto jump = [](int at, uint16_t op, uint32_t k, int yes, int no) {
+        return sock_filter{(uint16_t)(BPF_JMP | op | BPF_K), (uint8_t)(yes - at - 1), (uint8_t)(no - at - 1), k};
     };
-    f[1].jt = 0;  // 1 -> 2
-    f[1].jf = 7;  // 1 -> 9 KILL
-    f[3].jt = 0;  // 3 -> 4
-    f[3].jf = 4;  // 3 -> 8 ALLOW
-    f[5].jt = 1;  // 5 -> 7 DENY
-    f[5].jf = 0;  // 5 -> 6
-    f[6].jt = 0;  // 6 -> 7 DENY
-    f[6].jf = 1;  // 6 -> 8 ALLOW
+    auto verdict = [](uint32_t k) { return sock_filter{BPF_RET | BPF_K, 0, 0, k}; };
+    struct sock_filter f[] = {
+        load(offsetof(SeccompData, arch)),
+        jump(1, BPF_JEQ, kArch, 2, kKill),
+        load(offsetof(SeccompData, nr)),
+        jump(3, BPF_JGE, 0x40000000, kKill, 4),
+        jump(4, BPF_JEQ, kIoUringSetup, kNoSys, 5),
+        jump(5, BPF_JEQ, kSocket, 6, kAllow),
+        load(offsetof(SeccompData, args)),  // address family, low 32 bits
+        jump(7, BPF_JEQ, AF_UNIX, kAllow, 8),
+        jump(8, BPF_JEQ, AF_NETLINK, kAllow, kDeny),
+        verdict(SECCOMP_RET_ERRNO | ECONNREFUSED),
+        verdict(SECCOMP_RET_ALLOW),
+        verdict(SECCOMP_RET_ERRNO | ENOSYS),
+        verdict(SECCOMP_RET_KILL_PROCESS),
+    };
     return loadSeccomp(f, sizeof(f) / sizeof(f[0]));
 }
 
