@@ -472,17 +472,19 @@ late, crashes or changes its tools never touches the cached prompt prefix.
 **Lifetime.** A server starts when first used and stays up until the session
 ends. If it dies, the next call starts it again and tells the model that earlier
 state is gone; the outcome of a call that was under way is reported as unknown,
-and the call is not repeated. Both generations of the protocol work, over stdin/stdout and
-streamable HTTP: stateless requests (2026-07-28) and `initialize` sessions
-(2024-11-05 to 2025-11-25). The older SSE transport does not.
+and the call is not repeated. Both generations of the protocol work, over
+stdin/stdout and streamable HTTP: stateless requests (2026-07-28) and
+`initialize` sessions (2024-11-05 to 2025-11-25). The older SSE transport does
+not.
 
 **Authority.** A server runs in the same sandbox as a bash command, with its own
 grants instead of the model's:
 
-- It gets the environment variables its `env` names and no others, not even
-  those in `expose_env`. Write secrets as `${NAME}`, taken from the environment
-  or `~/.config/pocketharness/env`; a literal value that looks like a credential
-  is refused. Secrets are masked in everything the server returns.
+- Besides `PATH`, `LANG` and the like it gets only the environment variables
+  its `env` names, not those in `expose_env`. Write secrets as `${NAME}`, taken
+  from the environment or `~/.config/pocketharness/env`; a literal value that
+  looks like a credential is refused. Secrets are masked in everything the
+  server returns.
 - It reads the workspace, its own program and the files or directories that
   `args` and `env` name; it writes the workspace, session scratch and `/tmp`.
   Anything else takes `allow_read` or `allow_write`.
@@ -512,7 +514,8 @@ Keys beyond `command`/`args`/`env`/`cwd` and `url`/`headers`:
 `cwd` defaults to the server's home; `"."` is the workspace. Images a server
 returns are shown to the model, other bytes and results over 12,000 bytes are
 saved in session scratch. A server that needs a browser login works through
-`"command": "npx", "args": ["-y", "mcp-remote", "https://…"]`. Behind a proxy that
+`"command": "npx", "args": ["-y", "mcp-remote", "https://…"]`: `pocket --mcp NAME`
+prints the link, and the login stays in the server's home. Behind a proxy that
 inspects TLS, Node servers need `"NODE_EXTRA_CA_CERTS": "/path/ca.pem"` in `env`.
 Prompts, sampling, elicitation and roots are not supported.
 

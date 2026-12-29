@@ -120,8 +120,14 @@ std::string wireEffort(const ModelOptions& o, const std::string& level) {
     return level;
 }
 
-// Extra fields from the user's config win over everything pocket chose.
-json::Value finishBody(json::Object body, const ModelOptions& o) {
+// What every body gets last: the session's pin, and the extra fields from the
+// user's config, which win over everything pocket chose.
+json::Value finishBody(json::Object body, const ChatRequest& req) {
+    const ModelOptions& o = req.model.options;
+    // One stable id per Pocket session keeps follow-ups on the machine that
+    // holds the warm cache. A header pin is added with the other headers.
+    const std::string pin = o.promptCache ? sessionKeyOf(req.model.provider) : "";
+    if (!pin.empty() && !startsWith(pin, "header:") && !req.sessionTag.empty()) body[pin] = req.sessionTag;
     json::Value v(std::move(body));
     if (o.body.isObj()) json::mergePatch(v, o.body);
     return v;
@@ -371,11 +377,7 @@ json::Value buildOpenAiBody(const ChatRequest& req, bool withSystem) {
     // OpenRouter provider routing, e.g. model "hy4-preview@deepinfra".
     if (!req.model.routing.empty() && req.model.routing != "auto" && openRouter)
         b["provider"] = json::Object{{"order", json::Array{req.model.routing}}, {"allow_fallbacks", false}};
-    // One stable id per Pocket session keeps follow-ups on the machine that
-    // holds the warm cache. A header pin is added with the other headers.
-    const std::string pin = opt.promptCache ? sessionKeyOf(req.model.provider) : "";
-    if (!pin.empty() && !startsWith(pin, "header:") && !req.sessionTag.empty()) b[pin] = json::Value(req.sessionTag);
-    return finishBody(std::move(b), opt);
+    return finishBody(std::move(b), req);
 }
 
 std::string repairToolArgs(const std::string& raw, std::string* why) {
@@ -522,7 +524,7 @@ json::Value buildAnthropicBody(const ChatRequest& req) {
         budget = std::min(budget, std::max(1024L, maxTokens * 3 / 4));
         b["thinking"] = json::Object{{"type", "enabled"}, {"budget_tokens", budget}};
     }
-    return finishBody(std::move(b), opt);
+    return finishBody(std::move(b), req);
 }
 
 json::Value buildCodexBody(const ChatRequest& req) {
@@ -582,7 +584,7 @@ json::Value buildCodexBody(const ChatRequest& req) {
     if (req.model.options.reasoning != "none" && req.thinking != "auto" && req.thinking != "off")
         b["reasoning"] = json::Object{{"effort", wireEffort(req.model.options, req.thinking == "max" ? "xhigh" : req.thinking)},
                                       {"summary", "auto"}};
-    return finishBody(std::move(b), req.model.options);
+    return finishBody(std::move(b), req);
 }
 
 // ---------------------------------------------------------------------------

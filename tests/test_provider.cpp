@@ -519,7 +519,7 @@ TEST(provider_Session_Pin_Uses_What_The_Host_Documents) {
     CHECK(field("groq", "prompt_cache_key").empty() && field("xai", "prompt_cache_key").empty());  // xAI takes a header
     req.model = claude("some-model", "groq");
     req.model.provider.sessionKey = "user";
-    CHECK(buildOpenAiBody(req).at("user").asStr() == "s-1");
+    CHECK(buildOpenAiBody(req).at("user").asStr() == "s-1" && buildAnthropicBody(req).at("user").asStr() == "s-1");
     req.model.options.promptCache = false;
     CHECK(!buildOpenAiBody(req).has("user"));
     return "";
