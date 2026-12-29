@@ -4194,20 +4194,20 @@ TEST(agent_Compaction_Reads_The_Log_From_A_Warm_Cache) {
     return "";
 }
 
-TEST(agent_Effort_Is_Not_Lowered_On_A_Warm_Effort_Keyed_Cache) {
+TEST(agent_Effort_Weighs_Thinking_Against_Reading_Again) {
     std::string home = makeTempDir("pocket-effort-pin");
     HomeGuard guard(home);
     DoubleTools tools;
     CHECK(tools.ok && boxWrite(tools.auth, "note.txt", "evidence for the next step", 0644).ok);
-    // The same work on a model that files its cache under the effort, on one
-    // that does not, and on the first while the conversation is still short.
+    // A hard request opens at "high"; plain reading then asks for "medium". That
+    // is worth a new copy of a short conversation, not of a long one, and
+    // costs nothing where the cache does not depend on the effort.
     struct Case { std::string spec; long prompt; std::string expected; };
-    for (const Case& c : {Case{"openai:gpt-5.5", 20000, "medium"}, Case{"glm", 20000, "low"}, Case{"openai:gpt-5.5", 3000, "low"}}) {
+    for (const Case& c : {Case{"openai:gpt-5.5", 60000, "high"}, Case{"openai:gpt-5.5", 5000, "medium"}, Case{"glm", 60000, "medium"}}) {
         CacheScript script;
         script.reply = [&](size_t n, const ChatRequest&, ChatResponse& r) {
             used(r, c.prompt + (long)n * 100, n == 1 ? 0 : c.prompt);
-            if (n == 1) r.calls = {{"w1", "write", R"({"path":"out.txt","content":"changed )" + c.spec + std::to_string(c.prompt) + "\"}"}};
-            else if (n == 2) r.calls = {{"r2", "read", R"({"path":"note.txt"})"}};
+            if (n < 5) r.calls = {{"r" + std::to_string(n), "read", R"({"path":"note.txt","limit":)" + std::to_string(n) + "}"}};
             else r.text = "Finished.";
         };
         AgentOpts opts;
@@ -4216,10 +4216,15 @@ TEST(agent_Effort_Is_Not_Lowered_On_A_Warm_Effort_Keyed_Cache) {
         opts.tools = &tools.env;
         opts.request = std::ref(script);
         Agent agent(opts);
-        (void)agent.runTurn("say hello");
-        CHECK(script.seen.size() >= 3);
-        CHECK_EQ(script.seen[1].thinking, std::string("medium"));  // work was changed: going up is always allowed
-        CHECK_EQ(script.seen[2].thinking, c.expected);             // plain reading would be "low"
+        CHECK(agent.runTurn("Refactor the authentication architecture across all services and migrate the database").empty());
+        CHECK_EQ(script.seen[0].thinking, std::string("high"));
+        for (size_t i = 1; i < 5; ++i) CHECK_EQ(script.seen[i].thinking, c.expected);
+        // A level whose copy is recent stays in use, however long the text is.
+        if (c.expected == "medium") {
+            const size_t before = script.seen.size();
+            CHECK(agent.runTurn("Refactor the authentication architecture across all services and migrate the database").empty());
+            CHECK_EQ(script.seen[before].thinking, std::string("high"));
+        }
     }
     rmRf(home);
     return "";

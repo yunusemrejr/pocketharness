@@ -657,7 +657,35 @@ void Agent::noteCache(const ChatRequest& req, const ChatResponse& r) {
                 opts_.onNotice("learned " + modelKey(req.model) + " quirk: effort_keys_cache; keeping one reasoning level while its cache is warm");
         }
     }
-    cache_ = {req.model.spec, req.thinking, req.maxTokens, r.inTokens, r.cacheHit, nowMs()};
+    if (cache_.model != req.model.spec) cache_ = {};
+    cache_.model = req.model.spec;
+    cache_.thinking = req.thinking;
+    cache_.maxTokens = req.maxTokens;
+    cache_.prompt = r.inTokens;
+    cache_.hit = r.cacheHit;
+    cache_.atMs = nowMs();
+    cache_.levels[req.thinking] = {r.inTokens, cache_.atMs};
+}
+
+// Where the reasoning effort is part of the cached prefix, every level has its
+// own copy of the conversation, and returning to one means reading everything
+// said since at full price. Thinking deeper than asked for a few rounds can be
+// the cheaper way out. Thinking less than asked is not on offer.
+std::string Agent::cheapestEffort(const ResolvedModel& m, const std::string& wanted) const {
+    if (!cacheIsWarm(m, 1) || !effortKeysCache(m)) return wanted;
+    const ModelOptions& o = m.options;
+    const double ratio = o.inPrice > 0 && o.outPrice > 0 ? o.outPrice / o.inPrice : 5;
+    std::string best = wanted;
+    double least = -1;
+    // Reasoning tokens a tool round typically takes, over the few rounds a level lasts.
+    for (const auto& [level, tokens] : {std::pair{"low", 150}, {"medium", 400}, {"high", 900}}) {
+        if (thinkingRank(level) < thinkingRank(wanted)) continue;
+        auto seen = cache_.levels.find(level);
+        const bool fresh = seen != cache_.levels.end() && nowMs() - seen->second.second < 300000;
+        const double cost = (double)(cache_.prompt - (fresh ? seen->second.first : 0)) + 3 * tokens * ratio;
+        if (least < 0 || cost < least) { least = cost; best = level; }
+    }
+    return best;
 }
 
 std::string validateHistory(const std::vector<ChatMessage>& msgs) {
@@ -761,12 +789,8 @@ Result<ChatResponse> Agent::requestOnce() {
     req.thinking = calm ? "off" : effectiveThinking();
     if (opts_.thinking == "adaptive" && req.model.provider.protocol == "anthropic")
         req.thinking = "high";  // stable per-model cache prefix
-    // Where the effort is part of the cached prefix, thinking less about one
-    // round costs more than it saves: the whole history is read again at full
-    // price. Go up when the work asks for it, down only when nothing is lost.
-    if (opts_.thinking == "adaptive" && !calm && cacheIsWarm(req.model, 8192) && effortKeysCache(req.model) &&
-        thinkingRank(cache_.thinking) > thinkingRank(req.thinking))
-        req.thinking = cache_.thinking;
+    if (opts_.thinking == "adaptive" && !calm && req.model.provider.protocol != "anthropic")
+        req.thinking = cheapestEffort(req.model, req.thinking);
     calmNext_ = false;
     req.stream = true;
     req.maxTokens = completionBudget();

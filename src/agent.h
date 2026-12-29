@@ -281,6 +281,7 @@ class Agent {
     Result<ChatResponse> requestOnce();
     ChatRequest conversationRequest(const ResolvedModel& m) const;
     void noteCache(const ChatRequest& req, const ChatResponse& r);
+    std::string cheapestEffort(const ResolvedModel& m, const std::string& wanted) const;
     std::string summarizeInPlace();
     std::string effectiveThinking() const;
     // With `deferred`, usage is collected there instead of recorded, so
@@ -351,6 +352,7 @@ class Agent {
         std::string model, thinking;
         long maxTokens = 0, prompt = -1, hit = -1;
         int64_t atMs = 0;
+        std::map<std::string, std::pair<long, int64_t>> levels;  // reasoning level -> tokens it has read, and when
     } cache_;
     int effortChanges_ = 0, effortMisses_ = 0;  // ... of a cached conversation, and how many lost the cache
     long outputBoost_ = 1;  // doubled when replies hit the output cap (session-wide)
