@@ -36,8 +36,10 @@ provider entries, and less time spent between model and tool.
 - Adaptive thinking no longer throws a cached conversation away to save a little
   reasoning, on endpoints that file their cache by reasoning level.
 - Pin sessions the way each host documents (OpenRouter, OpenAI, Moonshot, Kimi,
-  Fireworks, xAI, Cloudflare), support `cache_ttl: "1h"`, price cache reads and
-  writes separately, and leave one-off prompts out of the cache.
+  Fireworks, xAI, Cloudflare), support `cache_ttl: "1h"`, and leave one-off
+  prompts out of the cache.
+- Price cache reads and writes separately. Without a published price, Claude's
+  cached input counts a tenth of the input price; it used to count a quarter.
 - `make bench-cache` measures all of this offline and fails when it regresses.
 
 **Providers**
@@ -79,11 +81,11 @@ provider entries, and less time spent between model and tool.
 - Send requests over 1 MiB without waiting for `100 Continue`, a full second per
   request with some servers.
 - Write and parse JSON in runs instead of single bytes, and hold streams no
-  longer than their events: building a 2 MB request takes about 40% less time,
-  processing a stream of 12,000 events 75% less.
+  longer than their events: building a 2 MB request takes about a third less
+  time, processing a stream of 12,000 events 75% less.
 - Load the model catalog once instead of once per role, and wait for the disk
   only where a conversation is at stake. A tool round in a conversation growing
-  to 2.4 MB costs pocket 21 ms instead of 71 (medians, instant local model,
+  to 2.4 MB costs pocket 21 ms instead of 72 (medians, instant local model,
   [measurements](docs/runtime-efficiency.md)).
 
 **Sessions**

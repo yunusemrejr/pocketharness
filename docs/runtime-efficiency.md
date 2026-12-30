@@ -103,17 +103,19 @@ required-asset failures, layout findings and H.264/AAC export and decoding.
 
 ## Requests, streams and disk writes (December 2026)
 
-Baseline `b4824a7`; GCC 13.3, `-O2`, x86-64, four cores. Medians.
+Baseline `b4824a7`; GCC 13.3, `-O2`, x86-64, four cores. Medians of nine runs of
+each build, taken in turns because the machine itself was not equally fast all
+the time.
 
 | What pocket spends on | Before | After |
 | --- | ---: | ---: |
-| Writing 1 MiB of source text as JSON | 3.5 ms | 1.2 ms |
+| Writing 1 MiB of source text as JSON | 3.6 ms | 1.2 ms |
 | Reading it back | 1.7 ms | 1.2 ms |
-| One request of 1.9 MB, text only | 26.5 ms | 15.9 ms |
-| One request of 7.5 MB, with four images | 72.7 ms | 41.6 ms |
-| One reply streamed as 12,000 reasoning deltas | 95.1 ms | 23.6 ms |
-| One tool round in a short conversation | 12.9 ms | 11.4 ms |
-| One tool round while a conversation grows to 2.4 MB | 70.9 ms | 20.9 ms |
+| One request of 1.9 MB, text only | 26.6 ms | 17.2 ms |
+| One request of 7.5 MB, with four images | 78.0 ms | 45.0 ms |
+| One reply streamed as 12,000 reasoning deltas | 101.5 ms | 24.2 ms |
+| One tool round in a short conversation | 13.9 ms | 12.7 ms |
+| One tool round while a conversation grows to 2.4 MB | 72.4 ms | 20.6 ms |
 
 The first two are the `wire_json` fixture of `make bench-runtime`. The others ran
 the whole path, curl included, against a server on the same machine that answers
