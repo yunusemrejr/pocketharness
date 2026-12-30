@@ -51,6 +51,14 @@ std::string renderLine(const std::string& line, bool& inFence);
 // Exposed for tests.
 size_t visibleWidth(const std::string& s);
 
+// For text a person decides on: whatever a terminal would act on, reorder or
+// not show at all is spelled out, as \x1b or \u202e. Exposed for tests.
+std::string spellOut(const std::string& s);
+
+// Rows a terminal needs for one line: a wide character that does not fit moves
+// to the next row whole, a tab never leaves its row. Exposed for tests.
+int wrappedRows(const std::string& line, int width);
+
 // Compact counts for the status line: 999, 1k, 12.4k, 200k, 1.5M.
 // Exposed for tests.
 std::string fmtK(long n);

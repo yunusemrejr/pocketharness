@@ -56,7 +56,7 @@ std::string toLower(std::string_view s);
 inline long estTokens(const std::string& s) { return (long)(s.size() + 3) / 4; }
 
 // Strip dangerous terminal control sequences from untrusted output.
-// Removes ESC, CSI sequences, OSC sequences, and C0 controls except \n and \t.
+// Removes ESC, CSI sequences, OSC sequences, and C0/C1 controls except \n and \t.
 std::string sanitizeTerminal(std::string_view in);
 
 // Expand a leading "~" or "~/" using $HOME.

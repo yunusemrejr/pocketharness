@@ -122,6 +122,10 @@ std::string sanitizeTerminal(std::string_view in) {
             ++i;  // drop DEL
             continue;
         }
+        if (c == 0xc2 && i + 1 < in.size() && (unsigned char)in[i + 1] >= 0x80 && (unsigned char)in[i + 1] < 0xa0) {
+            i += 2;  // C1 controls: U+009B is CSI, U+009D is OSC
+            continue;
+        }
         out.push_back(in[i]);
         ++i;
     }

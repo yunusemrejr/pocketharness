@@ -23,6 +23,88 @@ const std::string kCurrentSession = "20260927-030000-current";
 const std::string kPreviousSession = "20260927-020000-previous";
 const std::string kLockedSession = "20260927-040000-locked";
 const std::string kForeignSession = "20260927-050000-other-workspace";
+// As much of a terminal as pocket uses: what a person sees, and what has
+// scrolled off the top.
+struct Screen {
+    int rows, cols, bottom, r = 0, c = 0, savedR = 0, savedC = 0;
+    bool full = false;  // the cursor waits behind the last column
+    std::vector<std::vector<std::string>> cells;
+    std::vector<std::string> history;
+    size_t fed = 0;
+    Screen(int height, int width) : rows(height), cols(width), bottom(height - 1), cells((size_t)height, blank()) {}
+    std::vector<std::string> blank() const { return std::vector<std::string>((size_t)cols, " "); }
+    static std::string line(const std::vector<std::string>& row) {
+        std::string out = join(row, "");
+        return out.substr(0, out.find_last_not_of(' ') + 1);
+    }
+    void down() {
+        if (r == bottom) {
+            history.push_back(line(cells[0]));
+            cells.erase(cells.begin());
+            cells.insert(cells.begin() + bottom, blank());
+        } else if (r + 1 < rows) ++r;
+    }
+    void put(const std::string& glyph) {
+        const int width = (int)visibleWidth(glyph);
+        if (!width) return;
+        if (full || c + width > cols) down(), c = 0, full = false;
+        for (int i = 0; i < width; ++i) cells[(size_t)r][(size_t)(c + i)] = i ? "" : glyph;
+        c += width;
+        if (c >= cols) c = cols - 1, full = true;
+    }
+    void feed(const std::string& s) {
+        for (size_t i = fed; i < s.size(); fed = i) {
+            const unsigned char b = (unsigned char)s[i];
+            if (b != 0x1b) {
+                size_t n = b < 0xc0 ? 1 : b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+                if (i + n > s.size()) return;
+                if (b == '\n') down(), full = false;
+                else if (b == '\r') c = 0, full = false;
+                else if (b >= 0x20) put(s.substr(i, n));
+                i += n;
+                continue;
+            }
+            if (i + 1 >= s.size()) return;
+            if (s[i + 1] != '[') {
+                if (s[i + 1] == '7') savedR = r, savedC = c;
+                if (s[i + 1] == '8') r = std::min(savedR, rows - 1), c = std::min(savedC, cols - 1), full = false;
+                i += 2;
+                continue;
+            }
+            size_t end = i + 2;
+            while (end < s.size() && !(s[end] >= 0x40 && s[end] <= 0x7e)) ++end;
+            if (end >= s.size()) return;
+            const std::string args = s.substr(i + 2, end - i - 2);
+            const size_t semi = args.find(';');
+            const int first = atoi(args.c_str()), second = semi == std::string::npos ? 0 : atoi(args.c_str() + semi + 1);
+            auto erase = [&](int row, int from) { for (int x = from; x < cols; ++x) cells[(size_t)row][(size_t)x] = " "; };
+            switch (s[end]) {
+                case 'A': r = std::max(0, r - std::max(1, first)); break;
+                case 'B': r = std::min(rows - 1, r + std::max(1, first)); break;
+                case 'C': c = std::min(cols - 1, c + std::max(1, first)); break;
+                case 'H': r = std::clamp(first, 1, rows) - 1; c = std::clamp(second, 1, cols) - 1; break;
+                case 'J': erase(r, first == 2 ? 0 : c); for (int y = first == 2 ? 0 : r + 1; y < rows; ++y) erase(y, 0); break;
+                case 'K': erase(r, c); break;
+                case 'r': bottom = (second ? std::min(second, rows) : rows) - 1; r = c = 0; break;
+            }
+            if (s[end] != 'm' && s[end] != 'K') full = false;
+            i = end + 1;
+        }
+    }
+    // A window that shrinks pushes what is above the cursor into the history.
+    void resize(int height, int width) {
+        while (r >= height) { history.push_back(line(cells[0])); cells.erase(cells.begin()); --r; --savedR; }
+        rows = height; cols = width; bottom = rows - 1;
+        cells.resize((size_t)rows, blank());
+        for (auto& row : cells) row.resize((size_t)cols, " ");
+    }
+    std::string text() const {
+        std::string out = join(history, "\n");
+        for (const auto& row : cells) out += "\n" + line(row);
+        return out;
+    }
+};
+
 // A real PTY exercises terminal ownership and raw-mode input without network
 // requests or a terminal framework. A pipe holds the first mock response open.
 struct TuiFixture {
@@ -119,8 +201,18 @@ struct TuiFixture {
                     }
                 }
                 if (user == "approval" || user == "delayed approval") user = env.askApproval("fixture command", "fixture reason") ? "allowed" : "denied";
+                if (user == "approval then work") {
+                    user = env.askApproval("fixture command", "fixture reason") ? "allowed" : "denied";
+                    for (char go; read(gate[0], &go, 1) != 1;) {}  // until finishFirst()
+                }
                 if (user == "oversized approval")
                     user = env.askApproval(std::string(65537, 'x'), "fixture reason") ? "unexpected allowance" : "oversized rejected";
+                if (user == "hidden approval")
+                    user = env.askApproval("ls #\033]\ntrue || rm -rf x #\a \xc2\x9b" "2K \xe2\x80\xae", "fixture reason") ? "allowed" : "denied";
+                if (user == "open fence" && cb.onReasoning && cb.onToken) {
+                    cb.onReasoning("let me see\n```\nint x;");
+                    cb.onToken("plain **bold**\n");
+                }
                 if (user == "cancel" || user == "late approval") {
                     if (cb.onToken) cb.onToken("CANCEL_RUNNING\n");
                     for (int i = 0; i < 200 && cb.cancel && !cb.cancel->load(); ++i)
@@ -558,7 +650,7 @@ TEST(tui_Queued_Yes_Does_Not_Approve) {
     CHECK(t.waitFor("> retained draft"));
     t.finishFirst();
     CHECK(t.waitFor("Allow once? [y/N]"));
-    CHECK(!t.waitFor("allowed once", 120));
+    CHECK(!t.waitFor("allowed once", 750));
     CHECK(t.send("n"));
     CHECK(t.waitFor("REPLY:\"denied\""));
     CHECK(t.waitFor("REPLY:\"yes do X\""));
@@ -734,6 +826,61 @@ TEST(tui_Approval_Cancel_And_Picker_Typeahead) {
     CHECK(t.send("/models fast glm,glm\r"));
     CHECK(t.waitFor("only the review council accepts multiple"));
     CHECK(t.quit());
+    return "";
+}
+
+TEST(tui_Stray_Keys_At_An_Approval_Are_A_Draft) {
+    TuiFixture t;
+    CHECK(t.ready());
+    // Someone was typing when the question came up. Not one of these is an
+    // answer, nor may it stop pocket from listening.
+    for (const char* keys : {"x", "by", "\xc3\xa9", "\033[A", "\033[200~yes\r/thinking high\r\033[201~"}) {
+        t.output.clear();
+        CHECK(t.send("approval\r"));
+        CHECK(t.waitFor("Allow once? [y/N]"));
+        t.output.clear();
+        CHECK(t.send(keys));
+        CHECK(!t.waitFor("REPLY:", 300));
+        CHECK(t.output.find("allowed once") == std::string::npos && t.output.find("rejected") == std::string::npos);
+        CHECK(t.waitFor("Allow once? [y/N]"));  // asked again once the typing stops
+        CHECK(!t.waitFor("REPLY:", 750));
+        CHECK(t.send("y\r"));                   // Enter out of habit does not send the draft
+        CHECK(t.waitFor("REPLY:\"allowed\""));
+        CHECK(t.waitFor("done in"));
+        CHECK(!t.waitFor("REPLY:\"x", 60));
+        CHECK(t.send("\003"));  // drop the draft
+    }
+    CHECK(t.output.find("thinking: high") == std::string::npos);
+    // An answer written out in full leaves nothing behind.
+    for (const char* word : {"yes", "no"}) {
+        t.output.clear();
+        CHECK(t.send("approval then work\r"));
+        CHECK(t.waitFor("Allow once? [y/N]"));
+        for (const char* key = word; *key; ++key) CHECK(t.send(std::string(1, *key)) && !t.waitFor("REPLY:", 40));
+        CHECK(!t.waitFor("REPLY:", 700));
+        t.finishFirst();
+        CHECK(t.waitFor(word == std::string("yes") ? "REPLY:\"allowed\"" : "REPLY:\"denied\""));
+        CHECK(t.waitFor("done in"));
+        CHECK(t.send("next\r"));
+        CHECK(t.waitFor("REPLY:\"next\""));
+        CHECK(t.waitFor("done in"));
+    }
+    CHECK(t.quit());
+    return "";
+}
+
+TEST(tui_Approval_Shows_Every_Character) {
+    for (bool lineMode : {false, true}) {
+        TuiFixture t(80, 24, lineMode);
+        CHECK(t.ready());
+        CHECK(t.send(lineMode ? "hidden approval\n" : "hidden approval\r"));
+        CHECK(t.waitFor("Allow once? [y/N]"));
+        CHECK(t.output.find("ls #\\x1b]\r\n") != std::string::npos);
+        CHECK(t.output.find("true || rm -rf x #\\x07 \\u009b2K \\u202e") != std::string::npos);
+        CHECK(t.send(lineMode ? "n\n" : "n"));
+        CHECK(t.waitFor("REPLY:\"denied\""));
+        CHECK(t.quit());
+    }
     return "";
 }
 
@@ -936,7 +1083,6 @@ TEST(tui_Session_Resume_Preserves_Unsent_Images) {
 TEST(tui_Session_Footer_Limits_Streaming_To_Transcript_Region) {
     TuiFixture t(20, 24, false, false, true);
     CHECK(t.ready());
-    t.output.clear();
     CHECK(t.send("viewportstream\r"));
     CHECK(t.waitFor("TAIL_READY"));  // force one tail repaint after it is visible
     t.finishFirst();
@@ -1054,6 +1200,28 @@ TEST(tui_Unicode_Columns) {
     auto wide = layoutTuiInput({"你好"}, 0, 6, "", 3);
     CHECK(wide.rows == std::vector<std::string>({"你", "好"}));
     CHECK(wide.cursorRow == 1 && wide.cursorCol == 2);
+
+    CHECK_EQ(wrappedRows("", 80), 1);
+    CHECK_EQ(wrappedRows(std::string(80, 'x'), 80), 1);
+    CHECK_EQ(wrappedRows(std::string(81, 'x'), 80), 2);
+    CHECK_EQ(wrappedRows("\033[1m" + std::string(80, 'x') + "\033[0m", 80), 1);
+    CHECK_EQ(wrappedRows(std::string(78, 'x') + "\t\ty", 80), 1);  // a tab stops at the edge
+    // A wide character never straddles the edge: 40 + 40 + 1, not 162 / 81.
+    std::string chinese;
+    for (int i = 0; i < 81; ++i) chinese += "你";
+    CHECK_EQ(wrappedRows(chinese, 81), 3);
+    return "";
+}
+
+TEST(tui_Hidden_Characters_Are_Spelled_Out) {
+    CHECK_EQ(spellOut("rm -rf a\n\techo é 你好"), "rm -rf a\n\techo é 你好");
+    CHECK_EQ(spellOut("a\033]b\r\x7f"), "a\\x1b]b\\x0d\\x7f");
+    CHECK_EQ(spellOut("\xc2\x9b" "2K"), "\\u009b2K");
+    CHECK_EQ(spellOut("\xe2\x80\xaex\xef\xbb\xbf\xf3\xa0\x81\x81"), "\\u202ex\\ufeff\\ue0041");
+    CHECK_EQ(spellOut("a\x9b" "b\xe2"), "a\\x9b" "b\\xe2");  // stray bytes
+    CHECK_EQ(spellOut("\xc0\x9b"), "\\xc0\\x9b");              // so is an escape in a longer spelling
+    // Elsewhere these are dropped, in both spellings of the control.
+    CHECK_EQ(sanitizeTerminal("a\xc2\x9b" "2Kb\xc2\x9d" "c é"), "a2Kbc é");
     return "";
 }
 

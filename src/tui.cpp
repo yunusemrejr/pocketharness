@@ -16,9 +16,11 @@
 #include <condition_variable>
 #include <deque>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <utility>
 #include <wchar.h>
 
 #include "brain.h"
@@ -239,6 +241,14 @@ size_t stepFwd(const std::string& l, size_t col) {
             (c == 0xf0 && second < 0x90) || (c == 0xf4 && second >= 0x90)) return col + 1;
     }
     return col + n;
+}
+
+unsigned codePoint(const std::string& s, size_t at, size_t next) {  // next from stepFwd
+    const unsigned char lead = (unsigned char)s[at];
+    if (next - at < 2) return lead;
+    unsigned cp = lead & (0x7fu >> (next - at));
+    for (size_t j = at + 1; j < next; ++j) cp = (cp << 6) | ((unsigned char)s[j] & 0x3f);
+    return cp;
 }
 
 size_t columnBoundary(const std::string& line, size_t col) {
@@ -825,16 +835,48 @@ size_t visibleWidth(const std::string& s) {
             continue;
         }
         size_t next = stepFwd(s, i);
-        unsigned cp = c;
-        if (next - i > 1) {
-            cp = c & (0x7f >> (next - i));
-            for (size_t j = i + 1; j < next; ++j) cp = (cp << 6) | ((unsigned char)s[j] & 0x3f);
-        }
-        int cells = wcwidth((wchar_t)cp);
+        int cells = wcwidth((wchar_t)codePoint(s, i, next));
         w += (size_t)(cells < 0 ? 1 : cells);
         i = next;
     }
     return w;
+}
+
+int wrappedRows(const std::string& line, int width) {
+    int rows = 1, cell = 0;
+    const std::string plain = sanitizeTerminal(line);
+    for (size_t i = 0, next; i < plain.size(); i = next) {
+        next = stepFwd(plain, i);
+        if (plain[i] == '\t') {
+            if (cell < width) cell = std::min(width - 1, (cell / 8 + 1) * 8);
+            continue;
+        }
+        const int cells = (unsigned char)plain[i] < 0x80 ? 1 : (int)visibleWidth(plain.substr(i, next - i));
+        if (cell + cells > width) ++rows, cell = 0;
+        cell += cells;
+    }
+    return rows;
+}
+
+std::string spellOut(const std::string& s) {
+    // Controls, marks that turn the direction of text, and what has no width.
+    static constexpr unsigned hidden[][2] = {{0, 8}, {0xb, 0x1f}, {0x7f, 0x9f}, {0xad, 0xad}, {0x34f, 0x34f}, {0x61c, 0x61c},
+        {0x115f, 0x1160}, {0x180b, 0x180f}, {0x200b, 0x200f}, {0x2028, 0x202e}, {0x2060, 0x206f}, {0x3164, 0x3164},
+        {0xfe00, 0xfe0f}, {0xfeff, 0xfeff}, {0xffa0, 0xffa0}, {0xfff0, 0xfffb}, {0xe0000, 0xe0fff}};
+    std::string out;
+    for (size_t i = 0, next; i < s.size(); i = next) {
+        next = stepFwd(s, i);
+        const unsigned cp = codePoint(s, i, next);
+        const bool broken = cp >= 0x80 && next - i == 1;  // a stray byte, not a character
+        if (!broken && std::none_of(std::begin(hidden), std::end(hidden), [&](const auto& r) { return cp >= r[0] && cp <= r[1]; })) {
+            out.append(s, i, next - i);
+            continue;
+        }
+        char text[16];
+        snprintf(text, sizeof text, cp < 0x80 || broken ? "\\x%02x" : "\\u%04x", cp);
+        out += text;
+    }
+    return out;
 }
 
 TuiInputLayout layoutTuiInput(const std::vector<std::string>& lines, size_t row,
@@ -967,7 +1009,7 @@ bool askApprovalCli(const std::string& cmd, const std::string& reason) {
     if (g_endPartial) g_endPartial();  // don't draw over the live stream tail
     std::string box = std::string(col(C_YELLOW)) + col(C_BOLD) +
                       "\nPocketHarness blocked a potentially destructive command.\n" + col(C_RESET) +
-                      col(C_DIM) + sanitizeTerminal(reason) + col(C_RESET) + "\n\n  " + sanitizeTerminal(cmd) +
+                      col(C_DIM) + sanitizeTerminal(reason) + col(C_RESET) + "\n\n  " + spellOut(cmd) +
                       "\n\nAllow once? [y/N] ";
     if (g_approval && g_approval->in) {
         SharedInput* in = g_approval->in;
@@ -1731,9 +1773,14 @@ int runTurnInteractive(TuiOpts& opts, Agent& agent, const std::string& input, Sh
         post(Kind::Done, error);
     });
     bool thinkingHead = false;
-    std::optional<Event> waitingApproval;
-    int64_t lastSpin = 0;
+    std::optional<Event> waitingApproval, shownApproval;
+    int64_t lastSpin = 0, lastKey = 0, shownAt = 0;
+    std::string rest, held;  // of an answer typed out: "es" and Enter after y
     auto pump = [&] {
+        if (!held.empty() && (finished || nowMs() - lastKey >= 500)) {
+            if (rest != "\r") g_stdinPend = held + g_stdinPend;  // else a whole "yes" or "no"
+            held.clear();
+        }
         if (!approvalPending && queue.expirePickerEscape(interrupt)) draw();
         std::deque<Event> batch;
         {
@@ -1775,18 +1822,20 @@ int runTurnInteractive(TuiOpts& opts, Agent& agent, const std::string& input, Sh
             });
         }
         // Consume composer typeahead before establishing approval ownership.
-        // A buffered "yes do X" must remain a follow-up, never permission.
+        // A buffered "yes do X" must remain a follow-up, never permission: the
+        // question waits for a pause in the typing.
         if (finished || cancel.load()) {
             waitingApproval.reset();
             approvalPending = false;
         }
-        if (waitingApproval && !finished && !cancel.load() && g_stdinPend.empty() && !stdinReady() && !ed.inEscape && !ed.pasting &&
+        if (waitingApproval && !finished && !cancel.load() && nowMs() - lastKey >= 1000 && held.empty() && g_stdinPend.empty() && !stdinReady() && !ed.inEscape && !ed.pasting &&
             queue.pickerEscape.empty() && !queue.pickerPaste) {
             const Event& event = *waitingApproval;
             approvalPending = true;
             output([&] { rend.write("\nPocketHarness blocked a potentially destructive command.\n" +
-                sanitizeTerminal(event.extra) + "\n\n  " + sanitizeTerminal(event.text) + "\n\nAllow once? [y/N] "); });
-            waitingApproval.reset();
+                sanitizeTerminal(event.extra) + "\n\n  " + spellOut(event.text) + "\n\nAllow once? [y/N] "); });
+            shownApproval = std::exchange(waitingApproval, std::nullopt);
+            shownAt = nowMs();
             draw();
         }
         // Quiet ticks repaint only liveness, keeping large drafts cheap and
@@ -1805,36 +1854,55 @@ int runTurnInteractive(TuiOpts& opts, Agent& agent, const std::string& input, Sh
     control.pump = pump;
     control.interrupt = interrupt;
     control.consume = [&](const std::string& chunk) {
-        if (!approvalPending) {
-            bool consumed = queue.capturePicker(chunk, interrupt, [&](const std::string& text) {
-                output([&] { rend.write(text); });
-            });
-            if (consumed) draw();
-            return consumed;
-        }
-        // Typeahead typed while the prompt is up is never thrown away. The bytes
-        // are re-queued so the next line edit sees them: a buffered "yes do X"
-        // must stay a follow-up, and a message started mid-prompt must survive.
-        std::string leftover;
-        for (size_t i = 0; i < chunk.size(); ++i) {
-            char c = chunk[i];
-            int answer = c == 'y' || c == 'Y' ? 1 : c == 'n' || c == 'N' || c == '\r' || c == '\n' || c == 0x1b || c == 3 || c == 4 ? -1 : 0;
-            if (!answer) { leftover += c; continue; }
-            leftover.append(chunk, i + 1, std::string::npos);
-            if (c == 0x1b || c == 3 || c == 4) interrupt();
-            {
-                std::lock_guard<std::mutex> lock(events.mu);
-                events.approval = answer;
+        const int64_t pause = nowMs() - lastKey;
+        lastKey = nowMs();
+        if (!rest.empty()) {
+            const size_t at = pause < 500 && chunk.size() == 1 ? rest.find(chunk) : std::string::npos;
+            if (at == std::string::npos) {  // a new message after all
+                rest.clear();
+                if (!held.empty()) { g_stdinPend = std::exchange(held, "") + chunk + g_stdinPend; return true; }
+            } else {
+                held += chunk;
+                rest.erase(0, at + 1);
+                if (rest.empty()) held.clear();
+                return true;
             }
-            events.cv.notify_all();
-            activity = "working";
-            approvalPending = false;
-            output([&] { rend.write(answer > 0 ? "allowed once\n" : "rejected\n"); });
-            draw();
-            break;
         }
-        if (!leftover.empty()) g_stdinPend = leftover + g_stdinPend;
-        return true;
+        if (approvalPending) {
+            std::string key = chunk;
+            if (key == "\033") {  // Esc, or the first byte of an arrow key
+                std::string more;
+                if (readMore(more, 40)) g_stdinPend = more + g_stdinPend, key += more;
+            }
+            while (key.size() > 1 && (key.back() == '\r' || key.back() == '\n')) key.pop_back();
+            key = toLower(key);
+            if (key == "yes" || key == "no") key.resize(1);
+            const bool enter = key == "\r" || key == "\n", stop = key == "\033" || key == "\003" || key == "\004";
+            const bool typing = !stop && !ed.empty() && (enter || nowMs() - shownAt < 700);
+            if (!typing && (key == "y" || key == "n" || enter || stop)) {
+                if (stop) interrupt();
+                {
+                    std::lock_guard<std::mutex> lock(events.mu);
+                    events.approval = key == "y" ? 1 : -1;
+                }
+                events.cv.notify_all();
+                activity = "working";
+                approvalPending = false;
+                if (chunk.size() == 1) rest = key == "y" ? "es\r" : key == "n" ? "o\r" : "";
+                output([&] { rend.write(key == "y" ? "allowed once\n" : "rejected\n"); });
+                draw();
+                return true;
+            }
+            // Someone is writing: this belongs to the draft, and a letter of it
+            // is no permission. The question returns when the keys stop.
+            approvalPending = false;
+            waitingApproval = std::exchange(shownApproval, std::nullopt);
+        }
+        bool consumed = queue.capturePicker(chunk, interrupt, [&](const std::string& text) {
+            output([&] { rend.write(text); });
+        });
+        if (consumed) draw();
+        return consumed;
     };
     bool exitFlag = false;
     while (!finished) {
