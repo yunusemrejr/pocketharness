@@ -88,7 +88,12 @@ TEST(transport_Partial_And_Error_Streams_Fail_Closed) {
         http("data: {\"error\":{\"message\":\"Provider returned error\"}}\n\n"),
         http("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
         http("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\n"),
-        http("data: {\"error\":{\"message\":\"invalid model id\"}}\n\n")});
+        http("data: {\"error\":{\"message\":\"invalid model id\"}}\n\n"),
+        // The middle of the arguments was damaged on the way.
+        http("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"rm -rf build\"}}]}}]}\n\n"
+             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"-cache/o\n\n"
+             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\" && make\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"),
+        http("{\"detail\":[{\"type\":\"extra_forbidden\",\"loc\":[\"body\",\"tools\",0,\"strict\"],\"msg\":\"Extra inputs are not permitted\"},{\"loc\":[\"body\",\"n\"],\"msg\":\"Field required\"}]}", 422)});
     CHECK(!server.url.empty());
     auto req = requestFor(server);
     // Truncated tool stream and an in-band upstream error, both before any
@@ -102,8 +107,12 @@ TEST(transport_Partial_And_Error_Streams_Fail_Closed) {
         CHECK(!r.ok);
         if (i == 1) CHECK(r.error.find("invalid model") != std::string::npos);
     }
+    r = chatRequest(req, {});
+    CHECK(!r.ok && r.error.find("invalid JSON") != std::string::npos);
+    r = chatRequest(req, {});
+    CHECK_EQ(r.error, "HTTP 422: tools.0.strict: Extra inputs are not permitted; n: Field required");
     server.join();
-    CHECK_EQ(server.requests.size(), (size_t)5);
+    CHECK_EQ(server.requests.size(), (size_t)7);
     rmRf(dir);
     return "";
 }
@@ -286,6 +295,101 @@ TEST(transport_Rejected_Reasoning_Is_Dropped_Not_Blamed_On_The_Model) {
     CHECK(server.requests[1].find("bound") == std::string::npos && server.requests[1].find("earlier answer") != std::string::npos);
     CHECK(server.requests[1].find("\"adaptive\"") != std::string::npos);  // still thinking
     rmRf(dir);
+    return "";
+}
+
+namespace {
+// An endpoint that checks requests: "" = accepted, else what it complains about.
+struct Endpoint {
+    const char *name, *protocol, *model;
+    std::function<std::string(const json::Value& body)> refuses;
+};
+
+std::function<std::string(const json::Value&)> takesEfforts(std::string list, std::string before, std::string after) {
+    return [=](const json::Value& body) {
+        const std::string level = body.at("reasoning_effort").asStr();
+        return level.empty() || ("," + list + ",").find("," + level + ",") != std::string::npos ? "" : before + level + after;
+    };
+}
+
+// The texts are those of the providers' own servers, documentation or issues.
+std::vector<Endpoint> endpoints() {
+    auto noEffort = [](std::string text) {
+        return [=](const json::Value& body) { return body.has("reasoning_effort") ? text : std::string(); };
+    };
+    return {
+        {"OpenAI", "openai", "gpt-5.1", takesEfforts("none,low,medium,high", "Unsupported value: '",
+            "' is not supported with the 'gpt-5.1' model. Supported values are: 'none', 'low', 'medium', and 'high'.|reasoning_effort")},
+        {"the parameter is named apart", "openai", "o4", [](const json::Value& body) {
+            const std::string level = body.at("reasoning_effort").asStr();
+            return level == "xhigh" || level == "max" ? "Invalid value: '" + level + "'. Supported values are: 'low', 'medium', and 'high'.|reasoning_effort" : std::string(); }},
+        {"Groq, levels", "openai", "gpt-oss-120b", takesEfforts("low,medium,high", "", "`reasoning_effort` must be one of `low`, `medium`, or `high`")},
+        {"Groq, on or off", "openai", "qwen3-32b", takesEfforts("none,default", "", "`reasoning_effort` must be one of `none` or `default`")},
+        {"Groq, none at all", "openai", "llama", noEffort("`reasoning_effort` is not supported with this model")},
+        {"Ollama", "openai", "gpt-oss", takesEfforts("low,medium,high,none", "invalid reasoning value: \"", "\" (must be \"high\", \"medium\", \"low\", or \"none\")")},
+        {"Ollama, no thinking", "openai", "gemma", noEffort("\"gemma\" does not support thinking")},
+        {"Mistral", "openai", "mistral-medium", takesEfforts("high,none", "body.reasoning_effort: Input should be 'high' or 'none', not ", "")},
+        {"LiteLLM", "openai", "gpt-4o", noEffort("litellm.UnsupportedParamsError: openai does not support parameters: ['reasoning_effort'], for model=gpt-4o. "
+            "To drop these, set `litellm.drop_params=True`. Received Model Group=gpt-4o\nAvailable Model Group Fallbacks=None LiteLLM Retried: 0 times, LiteLLM Max Retries: 2")},
+        {"a level in the model's name", "openai", "qwen3-max", noEffort("reasoning_effort is not supported with model 'qwen3-max'")},
+        {"levels in passing", "openai", "m", noEffort("reasoning_effort (minimal, low, medium, high) is not available for this model")},
+        {"Claude API", "anthropic", "claude-sonnet-4-6", [](const json::Value& body) {
+            const std::string level = body.at("output_config").at("effort").asStr();
+            return level == "xhigh" ? std::string("This model does not support effort level 'xhigh'. Supported levels: high, low, max, medium.") : std::string(); }},
+        {"gateway older than effort", "anthropic", "claude-opus-4-7", [](const json::Value& body) {
+            if (body.has("output_config")) return std::string("output_config: Extra inputs are not permitted");
+            return body.at("thinking").at("type").asStr() == "enabled" ? std::string("\"thinking.type.enabled\" is not supported for this model. Use "
+                "\"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior.") : std::string(); }},
+        {"gateway older than adaptive thinking, new model", "anthropic", "claude-opus-4-7", [](const json::Value& body) {
+            const std::string type = body.at("thinking").at("type").asStr();
+            if (type == "adaptive") return std::string("thinking: Input tag 'adaptive' found using 'type' does not match any of the expected tags: 'disabled', 'enabled'");
+            if (body.has("output_config")) return std::string("output_config: Extra inputs are not permitted");
+            return type == "enabled" ? std::string("\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\" and "
+                "\"output_config.effort\" to control thinking behavior.") : std::string(); }},
+        {"gateway older than adaptive thinking", "anthropic", "claude-sonnet-4-6", [](const json::Value& body) {
+            if (body.at("thinking").at("type").asStr() == "adaptive") return std::string("thinking.type: Input should be 'enabled' or 'disabled', got 'adaptive'");
+            return body.has("output_config") ? std::string("output_config: Extra inputs are not permitted") : std::string(); }},
+        {"gateway older than display", "anthropic", "claude-opus-4-7", [](const json::Value& body) {
+            return body.at("thinking").has("display") ? std::string("thinking.adaptive.display: Extra inputs are not permitted") : std::string(); }},
+    };
+}
+}  // namespace
+
+TEST(transport_Refused_Levels_Settle_On_What_The_Endpoint_Takes) {
+    for (const Endpoint& endpoint : endpoints()) {
+        const std::string dir = makeTempDir("pocket-http-levels");
+        HomeGuard home(dir);
+        const bool claude = std::string(endpoint.protocol) == "anthropic";
+        std::string refused;  // everything the endpoint complained about in this call
+        LocalServer server(1000, [&](size_t, const std::string& request) {
+            auto body = json::parse(request.substr(request.find("\r\n\r\n") + 4));
+            std::string why = body.ok ? endpoint.refuses(body.value) : body.error, param;
+            if (why.empty())
+                return http(claude ? R"({"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"})" : R"({"choices":[{"message":{"content":"ok"}}]})");
+            refused += "\n  " + json::stringify(body.value).substr(0, 300) + "\n  -> " + why;
+            if (size_t bar = why.find('|'); bar != std::string::npos) param = why.substr(bar + 1), why.resize(bar);
+            json::Object error{{"message", why}};
+            if (!param.empty()) error["param"] = param;
+            return http(json::stringify(json::Object{{"error", error}}), 400);
+        });
+        ChatRequest req = requestFor(server);
+        req.model.provider.protocol = endpoint.protocol;
+        req.model.model = endpoint.model;
+        req.model.options.maxTokens = 32000;
+        // Any level may come first; each has to work, and to go on working.
+        for (int pass = 0; pass < 2; ++pass)
+            for (const char* level : {"high", "max", "off", "low", "minimal", "medium", "xhigh"}) {
+                refused.clear();
+                req.thinking = level;
+                auto r = chatRequest(req, {});
+                if (!r.ok) return std::string(endpoint.name) + ", " + level + ": " + r.error + refused;
+                if (pass && !refused.empty()) return std::string(endpoint.name) + ", " + level + ": forgot what it had learned" + refused;
+                // Asked to think, it must not switch thinking off.
+                if (std::string(level) != "off" && server.requests.back().find("\"none\"") != std::string::npos)
+                    return std::string(endpoint.name) + ", " + level + ": turned into none";
+            }
+        rmRf(dir);
+    }
     return "";
 }
 

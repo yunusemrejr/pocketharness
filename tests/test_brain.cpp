@@ -218,7 +218,16 @@ TEST(brain_Quirks_Read_The_Output_Limit) {
     // Prompt and reply together: shortening the reply is not the lesson.
     CHECK_EQ(cap("'max_tokens' is too large: 524288. This model's maximum context length is 32768 tokens and your request has 30000 input tokens"),
              std::string());
+    CHECK_EQ(cap("input length and `max_tokens` exceed context limit: 7000 + 64000 > 65536, decrease input length or `max_tokens`"), std::string());
     CHECK_EQ(cap("max_tokens must be an integer for glm-4.5-2024 and v3.2048"), std::string());
+    // Numbers that are no limits: status and error codes, what works without a stream.
+    CHECK_EQ(cap("<400> InternalError.Algo.InvalidParameter: Range of max_tokens should be [1, 65536]"), std::string("max_output=65536"));
+    CHECK_EQ(cap("invalid params, max_tokens is invalid (2013)"), std::string());
+    CHECK_EQ(cap("Requests with max_tokens > 4096 must have stream=true"), std::string());
+    sent.tokenParameter = "max_tokens";
+    CHECK_EQ(cap("litellm.BadRequestError: OpenAIException - Error code: 400 - {'error': {'message': \"Unsupported parameter: 'max_tokens' is not "
+                 "supported with this model. Use 'max_completion_tokens' instead.\", 'type': 'invalid_request_error', 'param': 'max_tokens'}}"),
+             std::string("max_completion_tokens"));
 
     std::string home = makeTempDir("pocket-output-cap");
     HomeGuard guard(home);

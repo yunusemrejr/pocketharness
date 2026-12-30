@@ -24,7 +24,11 @@ struct LocalServer {
     std::vector<std::string> requests;
     std::thread worker;
     explicit LocalServer(std::vector<std::string> replies, int delayMs = 0,
-                         std::function<void()> onRequest = {}) {
+                         std::function<void()> onRequest = {})
+        : LocalServer(replies.size(), [replies](size_t i, const std::string&) { return replies[i]; }, delayMs, std::move(onRequest)) {}
+    // A server that looks at each request before it answers.
+    LocalServer(size_t count, std::function<std::string(size_t, const std::string&)> answer, int delayMs = 0,
+                std::function<void()> onRequest = {}) {
         fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -33,9 +37,8 @@ struct LocalServer {
         if (fd < 0 || bind(fd, (sockaddr*)&addr, len) || listen(fd, 4) ||
             getsockname(fd, (sockaddr*)&addr, &len)) return;
         url = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port)) + "/v1";
-        worker = std::thread([this, replies, delayMs, onRequest] {
-            for (size_t i = 0; i < replies.size();) {
-                const auto& reply = replies[i];
+        worker = std::thread([this, count, answer, delayMs, onRequest] {
+            for (size_t i = 0; i < count;) {
                 pollfd wait{fd, POLLIN, 0};
                 if (poll(&wait, 1, 7000) <= 0) return;
                 int client = accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
@@ -54,7 +57,7 @@ struct LocalServer {
                     whole = end + 4 + (key == std::string::npos ? 0 : strtoul(request.c_str() + key + 15, nullptr, 10));
                 }
                 if (request.empty()) { close(client); continue; }  // port-only health probes
-                ++i;
+                const std::string reply = answer(i++, request);
                 requests.push_back(request);
                 if (onRequest) onRequest();
                 if (delayMs) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));

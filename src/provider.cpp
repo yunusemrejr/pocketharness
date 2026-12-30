@@ -108,16 +108,25 @@ void markConversationEnd(json::Array& messages, const json::Value& mark) {
 }
 
 // The level to send when an endpoint only takes some of them: the highest one
-// it accepts that is no higher than asked, else its lowest.
+// it accepts that is no higher than asked, else its lowest. "" = say nothing:
+// whoever asked for thinking does not want it switched off.
 std::string wireEffort(const ModelOptions& o, const std::string& level) {
-    static const std::vector<std::string> kLevels = {"none", "minimal", "low", "medium", "high", "xhigh", "max"};
+    const auto& all = kEffortLevels;
     const std::string accepted = "," + o.efforts + ",";
-    auto takes = [&](const std::string& l) { return accepted.find("," + l + ",") != std::string::npos; };
-    auto asked = std::find(kLevels.begin(), kLevels.end(), level);
-    if (o.efforts.empty() || asked == kLevels.end()) return level;
-    for (auto l = asked + 1; l != kLevels.begin();) if (takes(*--l)) return *l;
-    for (auto l = asked; l != kLevels.end(); ++l) if (takes(*l)) return *l;
-    return level;
+    auto takes = [&](const std::string& l) { return (l != "none" || level == "none") && accepted.find("," + l + ",") != std::string::npos; };
+    auto asked = std::find(all.begin(), all.end(), level);
+    if (o.efforts.empty() || asked == all.end()) return level;
+    for (auto l = asked + 1; l != all.begin();) if (takes(*--l)) return *l;
+    for (auto l = asked; l != all.end(); ++l) if (takes(*l)) return *l;
+    return "";
+}
+
+// The object that carries it, or nothing at all.
+void setEffort(json::Object& body, const char* field, const ModelOptions& o, const std::string& level) {
+    const std::string l = wireEffort(o, level);
+    if (l.empty()) return;
+    if (!body[field].isObj()) body[field] = json::obj();
+    body[field].asObj()["effort"] = l;
 }
 
 // What every body gets last: the session's pin, and the extra fields from the
@@ -366,9 +375,9 @@ json::Value buildOpenAiBody(const ChatRequest& req, bool withSystem) {
     } else if (openRouter) {
         if (off && !opt.thinkOff.empty())
             b["reasoning"] = opt.thinkOff == "disable" ? json::Object{{"enabled", false}} : json::Object{{"effort", opt.thinkOff}};
-        else if (req.thinking != "off") b["reasoning"] = json::Object{{"effort", wireEffort(opt, req.thinking)}};
+        else if (req.thinking != "off") setEffort(b, "reasoning", opt, req.thinking);
     } else if (req.thinking != "off" || isOpenAi(req.model.provider)) {
-        b["reasoning_effort"] = wireEffort(opt, off ? "none" : req.thinking);
+        if (std::string level = wireEffort(opt, off ? "none" : req.thinking); !level.empty()) b["reasoning_effort"] = level;
     }
     // DeepSeek thinks by default, so "none" must be sent as an explicit disable.
     const bool silent = off || opt.reasoning == "none";
@@ -510,14 +519,14 @@ json::Value buildAnthropicBody(const ChatRequest& req) {
     } else if (off) {
         // Silence means "think at the default effort" to newer Claude models.
         if (claude.thinksUnasked && claude.canDisable) b["thinking"] = json::Object{{"type", "disabled"}};
-        else if (claude.thinksUnasked) b["output_config"] = json::Object{{"effort", "low"}};
+        else if (claude.thinksUnasked) setEffort(b, "output_config", opt, "low");
     } else if (opt.reasoning == "adaptive" || (opt.reasoning != "budget" && claude.effort)) {
         json::Object thinking{{"type", "adaptive"}};
-        if (claude.xhigh) thinking["display"] = "summarized";  // these stream empty thinking by default
+        if (claude.xhigh && opt.thinkingDisplay) thinking["display"] = "summarized";  // these stream empty thinking by default
         b["thinking"] = json::Value(std::move(thinking));
         std::string effort = req.thinking == "minimal" ? "low" : req.thinking;
         if (effort == "xhigh" && !claude.xhigh) effort = "high";
-        b["output_config"] = json::Object{{"effort", wireEffort(opt, effort)}};
+        setEffort(b, "output_config", opt, effort);
     } else if (maxTokens > 1024) {
         long budget = req.thinking == "minimal" ? 1024 : req.thinking == "low" ? 2048 :
                       req.thinking == "medium" ? 8000 : req.thinking == "high" ? 16000 : 32000;
@@ -581,9 +590,10 @@ json::Value buildCodexBody(const ChatRequest& req) {
     b["input"] = json::Value(std::move(input));
     b["tools"] = json::Value(std::move(tools));
     if (!req.sessionTag.empty()) b["prompt_cache_key"] = req.sessionTag;
-    if (req.model.options.reasoning != "none" && req.thinking != "auto" && req.thinking != "off")
-        b["reasoning"] = json::Object{{"effort", wireEffort(req.model.options, req.thinking == "max" ? "xhigh" : req.thinking)},
-                                      {"summary", "auto"}};
+    if (req.model.options.reasoning != "none" && req.thinking != "auto" && req.thinking != "off") {
+        b["reasoning"] = json::Object{{"summary", "auto"}};
+        setEffort(b, "reasoning", req.model.options, req.thinking == "max" ? "xhigh" : req.thinking);
+    }
     return finishBody(std::move(b), req);
 }
 
@@ -605,7 +615,10 @@ std::string wireError(const json::Value& v) {
         std::string who = meta.at("provider_name").asStr();
         msg += (msg.empty() ? "" : " ") + ("(" + (who.empty() ? "upstream" : who) + ": " + raw.substr(0, 400) + ")");
     }
-    return msg.empty() ? json::stringify(e).substr(0, 400) : msg;
+    if (msg.empty()) return json::stringify(e).substr(0, 400);
+    // "Invalid value: 'max'" does not say of what; the field does.
+    const std::string& param = e.at("param").asStr();
+    return param.empty() || msg.find(param) != std::string::npos ? msg : msg + " (" + param + ")";
 }
 
 bool isContextOverflow(const std::string& err) {
@@ -751,7 +764,7 @@ std::vector<std::string> sseSplit(std::string_view chunk, std::string& carry) {
 void OpenAiStreamAcc::feed(const json::Value& p) {
     readUsage(p.at("usage"), *this);
     if (model.empty()) model = p.at("model").asStr();  // first chunk wins; "" stays unverified
-    if (error = wireError(p); !error.empty()) return;
+    if (std::string e = wireError(p); !e.empty()) { error = std::move(e); return; }  // an earlier error stays
     const auto& choices = p.at("choices");
     if (choices.isArr() && choices.size() > 0) {
         if (choices.at(0).at("finish_reason").isStr()) {
@@ -1487,9 +1500,16 @@ Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks
             auto v = json::parseWire(blob);
             std::string why = v.ok ? wireError(v.value) : trim(blob).substr(0, 300);
             if (why.empty() && v.ok) why = v.value.at("message").asStr();
-            if (why.empty() && v.ok) {  // FastAPI servers (vLLM and others)
+            if (why.empty() && v.ok) {  // FastAPI servers: one text, or where and what of every fault
                 const auto& detail = v.value.at("detail");
-                why = detail.isStr() ? detail.asStr() : detail.at((size_t)0).at("msg").asStr();
+                why = detail.asStr();
+                for (const auto& fault : detail.asArr()) {
+                    if (!why.empty()) why += "; ";
+                    for (const auto& step : fault.at("loc").asArr())
+                        if (step.asStr() != "body") why += (step.isStr() ? step.asStr() : std::to_string(step.asInt())) + ".";
+                    if (why.ends_with('.')) why.back() = ':', why += ' ';
+                    why += fault.at("msg").asStr();
+                }
             }
             if (!why.empty()) failMsg += ": " + why.substr(0, 800);
         }
@@ -1565,9 +1585,10 @@ bool applyQuirk(ModelOptions& o, const std::string& quirk) {
         return changed;
     };
     using S = std::string;
-    if (quirk == "no_reasoning") return set(o.reasoning, S("none"));
+    if (quirk == "no_reasoning" || quirk == "no_thinking_controls") return set(o.reasoning, S("none"));
     if (quirk == "adaptive_thinking") return set(o.reasoning, S("adaptive"));
     if (quirk == "budget_thinking") return set(o.reasoning, S("budget"));
+    if (quirk == "no_thinking_display") return set(o.thinkingDisplay, false);
     if (quirk == "no_stream_usage") return set(o.streamUsage, false);
     if (quirk == "no_cache_marks") return set(o.promptCache, false);
     if (quirk == "no_cache_ttl") return set(o.cacheTtl, S());
@@ -1588,7 +1609,9 @@ SentFeatures sentFeatures(const ChatRequest& req) {
     if (b.has("max_completion_tokens")) s.tokenParameter = "max_completion_tokens";
     s.maxTokens = b.at(s.tokenParameter).asInt(0);
     s.effort = b.at("reasoning_effort").asStr() + b.at("reasoning").at("effort").asStr() + b.at("output_config").at("effort").asStr();
+    s.efforts = req.model.options.efforts;
     s.thinking = b.at("thinking").at("type").asStr();
+    s.display = b.at("thinking").has("display");
     s.reasoning = !s.effort.empty() || !s.thinking.empty() || b.has("reasoning");
     s.cacheMarks = wantsCacheMarks(req);
     s.cacheTtl = s.cacheMarks && !req.model.options.cacheTtl.empty();
@@ -1614,6 +1637,7 @@ Result<ChatResponse> chatRequest(const ChatRequest& original, const ChatCallback
     const bool alwaysReasons = isDeepSeek(req.model) || (anthropic && claude.effort);
     for (const auto& q : brainQuirks(key))
         if (!(q == "no_reasoning" && alwaysReasons)) applyQuirk(req.model.options, q);
+    bool formRefused = false;
     for (int learned = 0;; ++learned) {
         int64_t t0 = nowMs();
         auto r = chatRequestOnce(req, cb);
@@ -1621,7 +1645,7 @@ Result<ChatResponse> chatRequest(const ChatRequest& original, const ChatCallback
         bool payloadFault = !r.ok && startsWith(r.error, "HTTP 4") && !startsWith(r.error, "HTTP 429");
         if (r.ok || (!payloadFault && r.error != "cancelled"))
             brainNoteHealth(brainRouteKey(req.model.provider.name, req.model.model, req.model.routing), r.ok, (long)(nowMs() - t0));
-        if (r.ok || learned >= 3) return r;
+        if (r.ok || learned >= 6) return r;  // every lesson leaves less to refuse
         const ModelOptions& o = req.model.options;
         // A stale catalog can miss that reasoning is mandatory: lower it
         // instead of learning "no_reasoning" (which means default=max effort).
@@ -1632,6 +1656,11 @@ Result<ChatResponse> chatRequest(const ChatRequest& original, const ChatCallback
         if (!payloadFault) return r;
         const SentFeatures sent = sentFeatures(req);
         std::string q = quirkFromError(r.error, sent);
+        // Neither way to ask for thinking suits: ask for nothing rather than take turns.
+        if (q == "adaptive_thinking" || q == "budget_thinking") {
+            if (formRefused) q = "no_thinking_controls";
+            formRefused = true;
+        }
         if (q == "drop_replay_once") {
             // Stored reasoning is only valid in the exact history it was made
             // in. The conversation survives without it; the reply is not worth

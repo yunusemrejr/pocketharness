@@ -386,7 +386,7 @@ void brainNoteQuirk(const std::string& modelKey, const std::string& quirk) {
     // One value per question: a newer answer replaces the older one.
     auto question = [](const std::string& q) {
         if (q == "max_tokens" || q == "max_completion_tokens") return std::string("token parameter");
-        if (q == "adaptive_thinking" || q == "budget_thinking") return std::string("thinking form");
+        if (q == "adaptive_thinking" || q == "budget_thinking" || q == "no_thinking_controls") return std::string("thinking form");
         return q.substr(0, q.find('='));
     };
     std::erase_if(qs.asArr(), [&](const json::Value& q) { return question(q.asStr()) == question(quirk); });
@@ -470,34 +470,48 @@ std::string brainStatus() {
 }
 
 namespace {
-// "Unsupported value: 'max'. Supported values are: 'low', 'medium', and
-// 'high'." names what does work. Returns the levels mentioned, comma-joined,
-// without the one that was sent.
-std::string effortsNamed(const std::string& e, const std::string& sent) {
-    std::string out;
-    for (const char* level : {"none", "minimal", "low", "medium", "high", "xhigh", "max"}) {
-        if (sent == level) continue;
-        const size_t len = strlen(level);
-        for (size_t at = e.find(level); at != std::string::npos; at = e.find(level, at + 1)) {
-            auto part = [&](size_t i) { return i < e.size() && (isalnum((unsigned char)e[i]) || e[i] == '_'); };
-            if ((at > 0 && part(at - 1)) || part(at + len)) continue;  // "max_tokens", "xhigh"
-            out += (out.empty() ? "" : ",") + std::string(level);
-            break;
+// The levels worth trying after one was refused: "Unsupported value: 'max'.
+// Supported values are: 'low', 'medium', and 'high'." names them. Whatever a
+// text says, fewer are left each time, so errors that merely mention a level
+// end in "" (none left) instead of going round in circles. "" also when the
+// complaint is about the parameter, not its value.
+std::string effortsLeft(const std::string& err, const SentFeatures& sent) {
+    auto names = [&](std::string level) {  // but "max_tokens", "xhigh", "qwen3-max" and Python's None are other words
+        for (int upper = 0; upper < 2; ++upper) {
+            for (size_t at = err.find(level); at != std::string::npos; at = err.find(level, at + 1)) {
+                auto part = [&](size_t i) { return i < err.size() && (isalnum((unsigned char)err[i]) || strchr("_-", err[i])); };
+                if (!part(at - 1) && !part(at + level.size())) return true;  // [-1] is past the end
+            }
+            std::transform(level.begin(), level.end(), level.begin(), ::toupper);
         }
+        return false;
+    };
+    auto in = [](const std::string& list, const std::string& level) { return ("," + list + ",").find("," + level + ",") != std::string::npos; };
+    auto join = [&](auto wanted) {
+        std::string list;
+        for (const auto& level : kEffortLevels) if (level != sent.effort && wanted(level)) list += (list.empty() ? "" : ",") + level;
+        return list;
+    };
+    std::string offered = join(names);
+    if (offered.empty()) {
+        if (!names(sent.effort)) return "";
+        // Every reasoning API has these three.
+        offered = !sent.efforts.empty() ? sent.efforts : in("low,medium,high", sent.effort) ? "" : "low,medium,high";
     }
-    return out;
+    return join([&](const std::string& level) { return in(offered, level) && (sent.efforts.empty() || in(sent.efforts, level)); });
 }
 
 // The output limit named by "max_tokens: 500000 > 128000, which is the maximum
 // ...", "supports at most 16384 completion tokens", "valid range is [1, 8192]":
 // the largest free-standing number below the one that was sent. 0 = none, or
-// the complaint is about prompt and reply together.
+// the complaint is about prompt and reply together, or about not streaming.
 long outputCapIn(const std::string& e, long sent) {
-    bool about = false;
-    for (const char* k : {"max_tokens", "max_completion_tokens", "max_output_tokens", "maxoutputtokens",
-                          "completion tokens", "output tokens"})
-        about |= e.find(k) != std::string::npos;
-    if (!about || e.find("context length") != std::string::npos || e.find("context_length") != std::string::npos) return 0;
+    auto says = [&](std::initializer_list<const char*> words) {
+        return std::any_of(words.begin(), words.end(), [&](const char* w) { return e.find(w) != std::string::npos; });
+    };
+    if (!says({"max_tokens", "max_completion_tokens", "max_output_tokens", "maxoutputtokens", "completion tokens", "output tokens"}) ||
+        !says({"at most", "maximum", "limit", "range", "between", "less than", "greater than", "larger than", "too large", "exceed", "up to", "<=", "> "}) ||
+        says({"context length", "context_length", "context limit", "context window", "stream"})) return 0;
     auto at = [&](size_t i) { return i < e.size() ? (unsigned char)e[i] : (unsigned char)' '; };
     long cap = 0;
     for (size_t i = 0; i < e.size();) {
@@ -511,7 +525,7 @@ long outputCapIn(const std::string& e, long sent) {
             continue;
         }
         if (e.compare(i, 12, " (exclusive)") == 0) --n;
-        if (n >= 256 && n < sent) cap = std::max(cap, n);
+        if (n >= 1024 && n < sent) cap = std::max(cap, n);  // smaller ones are status codes
     }
     return cap;
 }
@@ -520,23 +534,25 @@ long outputCapIn(const std::string& e, long sent) {
 std::string quirkFromError(const std::string& err, const SentFeatures& sent) {
     if (!startsWith(err, "HTTP 400") && !startsWith(err, "HTTP 422")) return "";
     std::string e = toLower(err);
-    auto says = [&](const char* text) { return e.find(text) != std::string::npos; };
+    auto says = [&](const std::string& text) { return e.find(text) != std::string::npos; };
     if (says("stream_options")) return "no_stream_usage";
+    const std::string other = sent.tokenParameter == "max_tokens" ? "max_completion_tokens" : "max_tokens";
+    if (says("use " + other) || says("use '" + other) || says("use `" + other) || says("use \"" + other)) return other;
     if (long cap = outputCapIn(e.substr(8), sent.maxTokens); cap > 0) return "max_output=" + std::to_string(cap);
-    if (says("max_completion_tokens"))
-        return sent.tokenParameter == "max_completion_tokens" ? "max_tokens" : "max_completion_tokens";
+    if (says("max_completion_tokens")) return other;
     if (sent.cacheMarks && says("cache_control")) return sent.cacheTtl && says("ttl") ? "no_cache_ttl" : "no_cache_marks";
     // Complaints about the shape of the history are not a missing capability:
     // retry this one request differently and learn nothing.
     if ((says("passed back") && says("reasoning")) || says("must start with a thinking block")) return "thinking_off_once";
     if (sent.replay && (says("signature") || says("encrypted") || says("cannot be modified"))) return "drop_replay_once";
     // One wrong level is no reason to give up the knob.
-    if (!sent.effort.empty() && says("effort")) {
-        std::string works = effortsNamed(e, sent.effort);
-        if (works.empty() && says(sent.effort.c_str()) && sent.effort != "low" && sent.effort != "medium" && sent.effort != "high")
-            works = "low,medium,high";  // the levels every reasoning API has
-        if (!works.empty()) return "efforts=" + works;
+    if (!sent.effort.empty()) {
+        const std::string left = effortsLeft(err, sent);
+        if (!left.empty() && (says("effort") || says("reasoning") || says("think") || left.find(',') != std::string::npos)) return "efforts=" + left;
+        // Gateways with an older schema: the rest may still pass.
+        if (says("output_config") && !says("effort")) return "efforts=none";
     }
+    if (sent.display && says("display")) return "no_thinking_display";
     // Claude takes a token budget up to 4.6 and an effort from there on.
     if (sent.thinking == "enabled" && says("adaptive")) return "adaptive_thinking";
     if (sent.thinking == "adaptive" && (says("adaptive") || says("effort"))) return "budget_thinking";

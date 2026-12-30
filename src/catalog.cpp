@@ -118,10 +118,9 @@ std::vector<CatalogModel> parseCatalog(const std::string& provider, const std::s
         // OpenRouter publishes whether reasoning can be turned off at all.
         const auto& rs = e.at("reasoning");
         if (rs.isObj() && rs.at("mandatory").asBool()) {
-            static const char* kEfforts[] = {"minimal", "low", "medium", "high", "xhigh", "max"};
-            for (const char* eff : kEfforts) {
+            for (const auto& level : kEffortLevels) {
                 for (const auto& s : rs.at("supported_efforts").asArr())
-                    if (s.asStr() == eff) m.floor = eff;
+                    if (s.asStr() == level && level != "none") m.floor = level;
                 if (!m.floor.empty()) break;
             }
             if (m.floor.empty()) m.floor = "low";

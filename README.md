@@ -725,8 +725,8 @@ effort parameters.
 **Learned quirks.** When a provider rejects a request with a recognizable
 400 (a reasoning level it does not know, `stream_options`, cache markers, the
 wrong max-token parameter, more reply tokens than the model can produce), the
-harness records what that model accepts in `brain.json` and retries — once,
-then forever after. A prompt that turns out too long for the model is summarized
+harness records what that model accepts in `brain.json` and retries, so the next
+session gets it right at once. A prompt that turns out too long for the model is summarized
 and sent again, and its real window is remembered for the session. Per-route EWMA
 health (provider, model and explicit routing; week-old data expires) is tracked
 the same way (`/brain`), so two models behind one gateway are judged separately.

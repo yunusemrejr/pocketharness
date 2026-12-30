@@ -27,6 +27,9 @@ std::string bundledSkillDir();  // ~/.local/share/pocketharness/skills (make ins
 std::string userRolesPath();    // ~/.config/pocketharness/roles.json (/models writes it)
 std::string userEnvPath();      // ~/.config/pocketharness/env (KEY=value, 0600)
 
+// Reasoning levels as they go over the wire, weakest first.
+inline const std::vector<std::string> kEffortLevels = {"none", "minimal", "low", "medium", "high", "xhigh", "max"};
+
 // Protocol differences stay data, not vendor classes. Overrides are explicit.
 struct ModelOptions {
     long maxTokens = 8192;
@@ -43,6 +46,7 @@ struct ModelOptions {
     // lowest effort (such models otherwise default to high/max effort).
     std::string thinkOff{};
     std::string efforts{};  // learned: the only reasoning levels accepted, "low,medium,high"
+    bool thinkingDisplay = true;  // learned: false where thinking.display is unknown
     long maxOutput = 0;     // most tokens the model can reply with, published or learned; 0 unknown
     json::Value body{};  // extra request fields, merged last; null removes one
     // USD per 1M tokens, -1 unknown. Config wins over the catalog.

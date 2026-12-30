@@ -41,12 +41,15 @@ provider entries, and less time spent between model and tool.
   fields) and `price`. An entry without `base_url` adjusts the built-in one.
 - Send Claude 4.6 and later an effort and older versions a token budget. Newer
   ones rejected the budget, from which pocket wrongly learned that they cannot
-  think. A rejected level becomes the nearest supported one.
+  think. A rejected level becomes the nearest supported one, whatever words the
+  endpoint finds for it.
 - Fix the `kimi-coding` and `minimax` endpoints, model ids containing `@`, and
   tool loops with Gemini, whose thought signatures were lost.
 - Summarize and resend a prompt that exceeds the model's real window, keep reply
   budgets below what the model can produce, and report refusals as such. Claude's
   server-side fallbacks work when switched on through `headers` and `body`.
+- Show the first error of a broken stream, not the last, and which field of a
+  request a server objects to.
 - Name misspelled config keys instead of ignoring them.
 
 **Sandbox**

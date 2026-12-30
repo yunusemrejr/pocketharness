@@ -592,6 +592,8 @@ TEST(provider_Wire_Errors_Keep_The_Upstream_Reason) {
     const std::string routed = error(R"({"error":{"message":"Provider returned error","code":400,"metadata":{"provider_name":"Anthropic",
         "raw":"{\"type\":\"error\",\"error\":{\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}"}}})");
     CHECK_EQ(routed, std::string("Provider returned error (Anthropic: prompt is too long: 210000 tokens > 200000 maximum)"));
+    CHECK_EQ(error(R"({"error":{"message":"Invalid value: 'x'.","param":"reasoning_effort"}})"), std::string("Invalid value: 'x'. (reasoning_effort)"));
+    CHECK_EQ(error(R"({"error":{"message":"model is unknown","param":"model"}})"), std::string("model is unknown"));
     // An explicit null is a normal chunk, not a failure.
     OpenAiStreamAcc acc;
     acc.feed(json::parse(R"({"error":null,"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})").value);
@@ -757,6 +759,30 @@ TEST(provider_Stream_Error_Preserves_Reported_Usage) {
     acc.feed(json::parse(R"({"error":{"message":"failed"},"usage":{"prompt_tokens":24,"completion_tokens":12,"cost":0.125}})").value);
     auto result = acc.finish();
     CHECK(result.error == "failed" && result.inTokens == 24 && result.outTokens == 12 && result.cost == 0.125);
+    return "";
+}
+
+TEST(provider_Stream_Errors_Are_Final) {
+    // Whatever follows, a call that lost a piece on the way must not run.
+    auto event = [](const char* text) { return json::parse(text).value; };
+    for (const char* fault : {R"({"error":{"message":"upstream closed"}})", R"({"choices":[{"delta":{"tool_calls":[{"index":64,"function":{"arguments":"x"}}]}}]})",
+                              R"({"choices":[{"delta":{"reasoning_details":[{"index":-1,"text":"x"}]}}]})"}) {
+        OpenAiStreamAcc acc;
+        acc.feed(event(R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"bash","arguments":"{\"cmd\":\"rm -rf /tmp/build"}}]}}]})"));
+        acc.feed(event(fault));
+        acc.feed(event(R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":" && make\"}"}}]},"finish_reason":"tool_calls"}]})"));
+        acc.feed(event(R"({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}})"));
+        CHECK(!acc.finish().error.empty());
+    }
+    AnthropicStreamAcc claude;
+    claude.feed(event(R"({"type":"error","error":{"message":"overloaded"}})"));
+    claude.feed(event(R"({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}})"));
+    claude.feed(event(R"({"type":"message_stop"})"));
+    CHECK_EQ(claude.finish().error, "overloaded");
+    CodexStreamAcc codex;
+    codex.feed(event(R"({"type":"error","message":"lost"})"));
+    codex.feed(event(R"({"type":"response.completed","response":{"usage":{"input_tokens":3}}})"));
+    CHECK_EQ(codex.finish().error, "lost");
     return "";
 }
 

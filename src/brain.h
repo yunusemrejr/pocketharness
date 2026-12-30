@@ -81,7 +81,9 @@ struct SentFeatures {
     std::string tokenParameter = "max_tokens";
     long maxTokens = 0;      // its value
     std::string effort{};    // reasoning level on the wire ("" = none sent)
+    std::string efforts{};   // the levels it was known to take ("" = nothing known)
     std::string thinking{};  // thinking.type on the wire ("adaptive", "enabled", ...)
+    bool display = false;    // thinking.display
     bool reasoning = false;  // any reasoning knob at all
     bool replay = false;     // reasoning kept from earlier turns
     bool cacheMarks = false, cacheTtl = false;
