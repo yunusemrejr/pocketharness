@@ -114,12 +114,13 @@ TEST(transport_No_File_Holds_The_Key) {
     CHECK(server.requests.at(0).find("Authorization: Bearer fixture-only-credential") != std::string::npos);
     CHECK(files > 0 && holding == 0);
     // Older versions did write it, and a crash left it there.
-    const std::string crashed = stateDir() + "/curl-1-old", running = stateDir() + "/curl-2-new";
-    for (const std::string& stage : {crashed, running})
-        CHECK(ensureDir(stage, 0700).ok && atomicWriteFile(stage + "/curl.conf", "key").ok);
-    std::filesystem::last_write_time(crashed, std::filesystem::file_time_type::clock::now() - std::chrono::hours(25));
+    const std::string crashed = stateDir() + "/curl-1-old", running = stateDir() + "/curl-2-new", other = stateDir() + "/sessions";
+    for (const std::string& folder : {crashed, running, other})
+        CHECK(ensureDir(folder, 0700).ok && atomicWriteFile(folder + "/curl.conf", "key").ok);
+    for (const std::string& folder : {crashed, other})
+        std::filesystem::last_write_time(folder, std::filesystem::file_time_type::clock::now() - std::chrono::hours(25));
     sweepRequestFolders();
-    CHECK(!std::filesystem::exists(crashed) && std::filesystem::exists(running));
+    CHECK(!std::filesystem::exists(crashed) && std::filesystem::exists(running) && std::filesystem::exists(other + "/curl.conf"));
     rmRf(dir);
     sweepRequestFolders();  // no state dir yet
     return "";
