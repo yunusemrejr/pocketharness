@@ -3,9 +3,12 @@
 #include "local_server.h"
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <thread>
+#include <utility>
 
 #include "../src/agent.h"
 #include "../src/config.h"
@@ -162,6 +165,19 @@ TEST(mcp_Signatures_Read_Like_Code) {
     CHECK_EQ(signature(R"({"$defs":{"A":{"anyOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/A"}]}},"properties":{"a":{"$ref":"#/$defs/A"}}})"),
              std::string("f(a?: any)"));
     CHECK_EQ(signature(R"({"properties":{"a":{"$ref":"#/properties/a"}}})"), std::string("f(a?: any)"));
+    // The fields can be somewhere else than in the schema itself: behind a
+    // reference, in parts, or in several variants.
+    CHECK_EQ(signature(R"({"$ref":"#/$defs/A","$defs":{"A":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}})"),
+             std::string("f(path: string)"));
+    CHECK_EQ(signature(R"({"allOf":[{"properties":{"a":{"type":"string"}}},{"properties":{"b":{"type":"integer"}},"required":["b"]}],"required":["a"]})"),
+             std::string("f(a: string, b: integer)"));
+    CHECK_EQ(signature(R"({"oneOf":[{"properties":{"id":{"type":"integer"}},"required":["id"]},{"properties":{"name":{"type":"string"}},"required":["name"]}]})"),
+             std::string("f({id: integer}|{name: string})"));
+    CHECK_EQ(signature(R"({"properties":{"id":{"type":"integer"},"name":{"type":"string"}},"anyOf":[{"required":["id"]},{"required":["name"]}]})"),
+             std::string("f(id?: integer, name?: string)"));
+    CHECK_EQ(signature(R"({"properties":{"p":{"allOf":[{"$ref":"#/$defs/M"}],"description":"how"}},"$defs":{"M":{"enum":["r","w"]}}})"),
+             std::string("f(p?: \"r\"|\"w\")"));
+    CHECK_EQ(signature(R"({"allOf":[{"$ref":"#"}],"properties":{"a":{"type":"string"}}})"), std::string("f(a?: string)"));
     return "";
 }
 
@@ -281,11 +297,67 @@ TEST(mcp_Server_That_Quits_On_The_Probe_Is_Started_Again) {
 TEST(mcp_Server_That_Ignores_The_Probe_Still_Works) {
     McpFixture f;
     CHECK(f.ok);
-    CHECK_EQ(f.use({f.serve("s", std::string("[ \"$1\" = server/discover ] && return\n") + kOlder)}), std::string());
+    CHECK_EQ(f.use({f.serve("s", std::string("[ \"$1\" = server/discover ] && return\n") + kOlder),
+                    // Reads it late, and then quits.
+                    f.serve("slow", std::string("[ \"$1\" = server/discover ] && { sleep 3.3; exit 1; }\n") + kOlder)}), std::string());
+    std::string second;
+    std::thread other([&] { second = f.run(R"({"server":"slow","tool":"go","args":"{}"})").output; });
     auto r = f.run(R"({"server":"s","tool":"go","args":"{}"})");
+    other.join();
     CHECK(r.ok);
     CHECK_EQ(r.output, std::string("ready=yes"));
     CHECK_EQ(count(f.log(), "started"), (size_t)1);
+    CHECK_EQ(second, std::string("ready=yes"));
+    CHECK_EQ(count(f.log("slow"), "started"), (size_t)2);
+    CHECK_EQ(count(f.log("slow"), "\"server/discover\""), (size_t)1);
+    return "";
+}
+
+TEST(mcp_Server_May_Refuse_A_Version_And_Name_Its_Own) {
+    McpFixture f;
+    CHECK(f.ok);
+    CHECK_EQ(f.use({f.serve("s", R"sh(
+[ "$1" = initialize ] && ! [[ $line == *'"protocolVersion":"2024-11-05"'* ]] && {
+  printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Unsupported protocol version","data":{"supported":["2024-11-05","2024-10-07"]}}}\n' "$id"
+  return
+}
+)sh" + std::string(kOlder))}), std::string());
+    CHECK_EQ(f.run(R"({"server":"s","tool":"go","args":"{}"})").output, std::string("ready=yes"));
+    CHECK_EQ(count(f.log(), "\"initialize\""), (size_t)2);
+    return "";
+}
+
+TEST(mcp_Replies_Are_Found_Among_What_Servers_Print) {
+    McpFixture f;
+    CHECK(f.ok);
+    CHECK_EQ(f.use({f.serve("s", R"sh(
+[ "$tool" = go ] && case $line in
+  *'"how":"text id"'*) printf '{"level":"error","error":"not me"}\n{"id":%s,"level":"info"}\n{"jsonrpc":"2.0","id":"%s","result":{"content":[{"type":"text","text":"half \\ud83d"}]}}\n' "$id" "$id"; return;;
+  *'"how":"no id"'*) echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"cannot parse","data":{"at":"column 9"}}}'; return;;
+  *'"how":"plain"'*) printf '{"jsonrpc":"2.0","id":%s,"error":"no such page"}\n' "$id"; return;;
+esac
+)sh" + std::string(kOlder), "\"timeout\":3,")}), std::string());
+    auto how = [&](const std::string& what) { return f.run("{\"server\":\"s\",\"tool\":\"go\",\"args\":{\"how\":\"" + what + "\"}}"); };
+    CHECK_EQ(how("text id").output, std::string("half \xef\xbf\xbd"));
+    auto r = how("no id");
+    CHECK(!r.ok);
+    CHECK_EQ(r.output, std::string("cannot parse\n{\"at\":\"column 9\"}"));
+    CHECK_EQ(how("plain").output, std::string("no such page"));
+    CHECK_EQ(how("as usual").output, std::string("ready=yes"));
+    return "";
+}
+
+TEST(mcp_Tool_List_That_Never_Ends_Is_Read_Once) {
+    McpFixture f;
+    CHECK(f.ok);
+    CHECK_EQ(f.use({f.serve("s", R"sh(
+case $1 in
+  server/discover) modern "";;
+  tools/list) reply '{"tools":[{"name":"one","inputSchema":{}},{"name":"one","inputSchema":{}},{"name":"two","inputSchema":{}}],"nextCursor":"again"}';;
+esac
+)sh")}), std::string());
+    CHECK(has(f.run(R"({"server":"s"})").output, "s: 2 tools."));
+    CHECK_EQ(count(f.log(), "\"tools/list\""), (size_t)2);
     return "";
 }
 
@@ -295,7 +367,8 @@ TEST(mcp_Failed_Start_Says_Why) {
     (void)atomicWriteFile(f.base + "/bad.sh", "echo 'API key missing, see docs' >&2; exit 4\n", 0644);
     CHECK_EQ(f.use({R"("none":{"command":"no-such-program-here"})", "\"bad\":{\"command\":\"bash\",\"args\":[\"" + f.base + "/bad.sh\"]}",
                     R"("unset":{"command":"bash","env":{"A":"${POCKET_TEST_UNSET_VARIABLE}"}})",
-                    R"("path":{"command":"bash","allow_read":["/no/such/place"]})"}), std::string());
+                    R"("path":{"command":"bash","allow_read":["/no/such/place"]})", R"("dir":{"command":"bash","cwd":"/no/such/dir"})",
+                    f.serve("dies", std::string("[ \"$1\" = tools/list ] && { echo 'no database' >&2; exit 5; }\n") + kOlder)}), std::string());
     auto r = f.run(R"({"server":"none"})");
     CHECK(!r.ok && has(r.output, "command not found: no-such-program-here"));
     r = f.run(R"({"server":"bad"})");
@@ -305,6 +378,92 @@ TEST(mcp_Failed_Start_Says_Why) {
     CHECK(!r.ok && has(r.output, "POCKET_TEST_UNSET_VARIABLE"));
     r = f.run(R"({"server":"path"})");
     CHECK(!r.ok && has(r.output, "allow_read: no such path: /no/such/place"));
+    CHECK(has(f.run(R"({"server":"dir"})").output, "cwd: no such directory: /no/such/dir"));
+    r = f.run(R"({"server":"dies"})");
+    CHECK(!r.ok && has(r.output, "cannot list its tools: the server exited (status 5)") && has(r.output, "no database"));
+    return "";
+}
+
+TEST(mcp_Hints_Fit_The_Trouble) {
+    McpFixture f;
+    CHECK(f.ok);
+    CHECK_EQ(f.use({f.serve("s", R"sh(
+oops() { reply '{"isError":true,"content":[{"type":"text","text":"'"$1"'"}]}'; }
+case $1 in
+  server/discover) modern "";;
+  tools/list) reply '{"tools":[{"name":"api","inputSchema":{}},{"name":"file","inputSchema":{}},{"name":"node","inputSchema":{}}]}';;
+  tools/call) case $tool in
+    api) oops "GitHub: 403 Permission denied for https://api.example.com/repos/x";;
+    file) oops "open /srv/notes.txt: permission denied";;
+    node) oops "Error: EACCES: could not write";;
+  esac;;
+esac
+)sh")}), std::string());
+    auto call = [&](const std::string& tool) { return f.run("{\"server\":\"s\",\"tool\":\"" + tool + "\",\"args\":\"{}\"}").output; };
+    CHECK(!has(call("api"), "allow_read"));
+    CHECK(has(call("file"), "allow_read") && has(call("node"), "allow_read"));
+    return "";
+}
+
+TEST(mcp_Sign_In_Link_Is_Shown_Whole) {
+    McpFixture f;
+    CHECK(f.ok);
+    // Downloads chatter for a while before the link comes.
+    CHECK_EQ(f.use({f.serve("s", R"sh(
+[ "$1" = server/discover ] && {
+  for i in $(seq 30); do echo "fetching $i" >&2; done
+  echo "Open https://login.example.com/authorize?state=$(head -c 900 /dev/zero | tr '\0' s)&end=1" >&2
+  sleep 4.5
+}
+)sh" + std::string(kModern))}), std::string());
+    CHECK(f.run(R"({"server":"s"})").ok);
+    CHECK(saw(f, "sssss&end=1"));
+    CHECK(saw(f, "fetching 1") && !saw(f, "fetching 30"));
+    return "";
+}
+
+TEST(mcp_Calls_Refused_By_A_Tool_Are_Not_Repeated) {
+    McpFixture f;
+    CHECK(f.ok);
+    // The number means "wrong headers, not read" over HTTP and nothing here.
+    CHECK_EQ(f.use({f.serve("s", std::string("[ \"$1\" = tools/call ] && { fail -32020 'quota reached'; return; }\n") + kModern)}), std::string());
+    auto r = f.run(R"({"server":"s","tool":"count_calls","args":"{}"})");
+    CHECK(!r.ok);
+    CHECK_EQ(r.output, std::string("quota reached"));
+    CHECK_EQ(count(f.log(), "\"tools/call\""), (size_t)1);
+    return "";
+}
+
+TEST(mcp_Results_Lose_Nothing_And_Say_Nothing_Twice) {
+    McpFixture f;
+    CHECK(f.ok);
+    CHECK_EQ(f.use({f.serve("s", R"sh(
+case $1 in
+  server/discover) modern "";;
+  tools/list) reply '{"tools":[{"name":"go","description":"'"$(head -c 20000 /dev/zero | tr '\0' d)"'","inputSchema":{}}]}';;
+  tools/call) [[ $line =~ \"n\":([0-9]+) ]]; case ${BASH_REMATCH[1]} in
+    1) reply '{"content":[{"type":"text","text":"Found 2 files"}],"structuredContent":{"files":["a.txt","b.txt"]}}';;
+    2) reply '{"content":[{"type":"text","text":"{\n  \"files\": [\"a \\\"q\\\"\\n\\u00e9.txt\"]\n}"}],"structuredContent":{"files":["a \"q\"\né.txt"],"next":null}}';;
+    3) reply '{"content":[{"type":"text","text":"alpha"},{"type":"text","text":"beta"}],"structuredContent":{"result":["alpha","beta"]}}';;
+    4) reply '{"content":"just text"}';;
+    5) reply '{"content":{"type":"text","text":"one part"}}';;
+    6) reply '{"structuredContent":{"id":1234567890123456789}}';;
+    1234567890123456789) text "$line" | sed 's/.*"n":\([0-9]*\).*/{"jsonrpc":"2.0","id":'$id',"result":{"content":"\1"}}/';;
+  esac;;
+esac
+)sh")}), std::string());
+    auto call = [&](const std::string& n) { return f.run("{\"server\":\"s\",\"tool\":\"go\",\"args\":\"{\\\"n\\\":" + n + "}\"}").output; };
+    CHECK_EQ(call("1"), std::string("Found 2 files\n{\"files\":[\"a.txt\",\"b.txt\"]}"));
+    CHECK_EQ(call("2"), std::string("{\n  \"files\": [\"a \\\"q\\\"\\n\\u00e9.txt\"]\n}"));  // the same thing in both forms
+    CHECK_EQ(call("3"), std::string("alpha\nbeta"));
+    CHECK_EQ(call("4"), std::string("just text"));
+    CHECK_EQ(call("5"), std::string("one part"));
+    CHECK_EQ(call("6"), std::string("{\"id\":1234567890123456789}"));
+    CHECK_EQ(call("1234567890123456789"), std::string("1234567890123456789"));
+    // A description beyond the size of a tool result is kept like a long result.
+    auto r = f.run(R"({"server":"s","tool":"go"})");
+    CHECK(r.ok && has(r.output, "bytes, shortened below; all of it is in $TMPDIR/mcp-") && has(r.output, "Nothing was called"));
+    CHECK(r.output.find("Nothing was called") < 300);
     return "";
 }
 
@@ -404,6 +563,9 @@ esac
     CHECK(!r.ok && has(r.output, "blocked destructive action"));
     CHECK_EQ(asked, std::string(R"(mcp s wipe {"disk":"sda"})"));
     CHECK_EQ(count(f.log(), "tools/call"), (size_t)1);
+    // All of it is shown: the end may be what matters.
+    CHECK(!f.run("{\"server\":\"s\",\"tool\":\"wipe\",\"args\":\"{\\\"disk\\\":\\\"" + std::string(20000, 'x') + "/etc\\\"}\"}").ok);
+    CHECK(asked.size() > 20000 && endsWith(asked, "/etc\"}"));
     answer = true;
     CHECK_EQ(f.run(wipe).output, std::string("wipe done"));
 
@@ -614,9 +776,29 @@ std::string header(const std::string& request, const std::string& name) {
     const size_t from = at + name.size() + 3;
     return trim(head.substr(from, head.find("\r\n", from) - from));
 }
-std::string method(const std::string& request) {
-    return json::parse(request.substr(request.find("\r\n\r\n") + 4)).value.at("method").asStr();
+json::Value message(const std::string& request) { return json::parse(request.substr(request.find("\r\n\r\n") + 4)).value; }
+std::string method(const std::string& request) { return message(request).at("method").asStr(); }
+size_t sent(const LocalServer& server, const std::string& what) {
+    return (size_t)std::count_if(server.requests.begin(), server.requests.end(), [&](const auto& r) { return method(r) == what; });
 }
+
+// An endpoint of the older kind with one tool. `rest` gets what comes after the
+// start: the id and method of a request, and all of it.
+using Rest = std::function<std::string(int id, const std::string& method, const std::string& request)>;
+std::function<std::string(size_t, const std::string&)> sessions(Rest rest) {
+    return [rest](size_t, const std::string& request) {
+        const std::string what = method(request);
+        const int id = (int)message(request).at("id").asInt();
+        if (what == "server/discover") return http(R"({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Bad Request"}})", 400);
+        if (what == "initialize")
+            return http(rpc(id, R"({"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"t","version":"1"}})"), 200, "Mcp-Session-Id: s\r\n");
+        if (what == "notifications/initialized") return http("", 202);
+        if (what == "tools/list") return http(rpc(id, R"({"tools":[{"name":"go","inputSchema":{}}]})"));
+        return rest(id, what, request);
+    };
+}
+std::string said(const std::string& text) { return "{\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]}"; }
+const char* const kGo = R"({"server":"web","tool":"go","args":"{}"})";
 }  // namespace
 
 TEST(mcp_Http_Requests_Stand_Alone_In_The_Current_Protocol) {
@@ -627,7 +809,8 @@ TEST(mcp_Http_Requests_Stand_Alone_In_The_Current_Protocol) {
     LocalServer server({http(rpc(1, kDiscovered)), http(rpc(2, tools)),
                         http("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\ndata: " +
                              rpc(3, R"({"content":[{"type":"text","text":"key web-secret-1 works"}]})") + "\n\n"),
-                        http(rpc(4, R"({"content":[]})"))});
+                        http("\xef\xbb\xbf" + rpc(4, R"({"content":[{"type":"text","text":"half \ud83d"}]})")),
+                        http("data: " + rpc(5, R"({"content":[{"type":"text","text":"half \ud83d"}]})") + "\n\n")});
     CHECK_EQ(f.use({endpoint(server.url + "?team=red", R"("headers":{"Authorization":"Bearer ${POCKET_TEST_WEB_KEY}"},)")}), std::string());
     auto r = f.run(R"({"server":"web"})");
     CHECK(r.ok);
@@ -636,13 +819,13 @@ TEST(mcp_Http_Requests_Stand_Alone_In_The_Current_Protocol) {
     r = f.run(R"({"server":"web","tool":"look up","args":{"region":"Zürich","deep":{"n":3},"q":"x"}})");
     CHECK(r.ok);
     CHECK_EQ(r.output, std::string("key *** works"));
-    r = f.run(R"({"server":"web","tool":"look up","args":{"region":"eu west"}})");
-    CHECK(r.ok);
+    // Half a character is no reason to lose the rest, in either form of a reply.
+    for (int i = 0; i < 2; ++i) CHECK_EQ(f.run(R"({"server":"web","tool":"look up","args":{"region":"eu west"}})").output, std::string("half \xef\xbf\xbd"));
     CHECK(has(f.env.mcp->status(), "web: " + server.url + " (ready, protocol 2026-07-28"));
     CHECK(!has(f.env.mcp->status(), "team"));
     f.env.mcp.reset();
     server.join();
-    CHECK_EQ(server.requests.size(), (size_t)4);
+    CHECK_EQ(server.requests.size(), (size_t)5);
     CHECK(startsWith(server.requests[0], "POST /v1?team=red HTTP"));
     for (const auto& request : server.requests) {
         CHECK_EQ(header(request, "Authorization"), std::string("Bearer web-secret-1"));
@@ -695,6 +878,32 @@ TEST(mcp_Http_Session_Is_Kept_Renewed_And_Closed) {
     return "";
 }
 
+TEST(mcp_Http_Session_Of_A_Refused_Version_Is_Not_Used) {
+    McpFixture f;
+    CHECK(f.ok);
+    // The common SDK opens a session before it looks at the version.
+    int hellos = 0;
+    LocalServer server(100, [&](size_t, const std::string& request) {
+        const std::string what = method(request);
+        const int id = (int)message(request).at("id").asInt();
+        if (what == "server/discover") return http("", 400);
+        if (what == "tools/call") return http(rpc(id, R"({"content":"done"})"));
+        if (what != "initialize") return http(rpc(id, R"({"tools":[{"name":"go"}]})"));
+        const std::string opened = "Mcp-Session-Id: " + std::to_string(++hellos) + "\r\n";
+        if (hellos == 1) return http("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) + R"(,"error":{"code":-32602,"message":"Unsupported","data":{"supported":["2025-03-26"]}}})", 200, opened);
+        return http(rpc(id, R"({"protocolVersion":"2025-03-26","capabilities":{}})"), 200, opened);
+    });
+    CHECK_EQ(f.use({endpoint(server.url)}), std::string());
+    CHECK_EQ(f.run(kGo).output, std::string("done"));
+    server.stop();
+    CHECK_EQ(hellos, 2);
+    for (const auto& request : server.requests) {
+        if (method(request) == "initialize") CHECK_EQ(header(request, "Mcp-Session-Id"), std::string("(absent)"));
+        if (method(request) == "tools/call") CHECK_EQ(header(request, "Mcp-Session-Id"), std::string("2"));
+    }
+    return "";
+}
+
 TEST(mcp_Http_Failures_Say_What_To_Do) {
     McpFixture f;
     CHECK(f.ok);
@@ -710,10 +919,208 @@ TEST(mcp_Http_Failures_Say_What_To_Do) {
         auto r = f.run(R"({"server":"web"})");
         CHECK(!r.ok && has(r.output, "moved to https://elsewhere.example/mcp"));
     }
+    {   // Not an endpoint at all, and one of a kind from before.
+        LocalServer server(100, [](size_t i, const std::string&) {
+            return i < 2 ? http("<!doctype html><p>Welcome", 200, "Content-Type: text/html\r\n") : http("Method Not Allowed", 405); });
+        CHECK_EQ(f.use({endpoint(server.url)}), std::string());
+        CHECK(has(f.run(R"({"server":"web"})").output, "HTTP 200: a web page, not an MCP endpoint"));
+        auto r = f.run(R"({"server":"web"})");
+        CHECK(has(r.output, "HTTP 405: Method Not Allowed") && has(r.output, "older HTTP+SSE transport") && has(r.output, "mcp-remote"));
+    }
     CHECK_EQ(f.use({endpoint("http://127.0.0.1:1/mcp")}), std::string());
     CHECK(!f.run(R"({"server":"web"})").ok);
     f.env.allowNet = false;
     auto r = f.run(R"({"server":"web"})");
     CHECK(!r.ok && has(r.output, "offline"));
+    return "";
+}
+
+TEST(mcp_Http_Calls_Are_Repeated_Only_When_They_Cannot_Have_Run) {
+    McpFixture f;
+    CHECK(f.ok);
+    {   // Refused before it was read, in the words of the common SDK.
+        bool dropped = true;
+        LocalServer server(100, sessions([&](int id, const std::string& what, const std::string&) {
+            if (what != "tools/call" || !std::exchange(dropped, false)) return http(rpc(id, said("ok")));
+            return http(R"({"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: No valid session ID provided"},"id":null})", 400);
+        }));
+        CHECK_EQ(f.use({endpoint(server.url)}), std::string());
+        auto r = f.run(kGo);
+        CHECK(r.ok && has(r.output, "state from earlier calls is gone") && endsWith(r.output, "\nok"));
+        server.stop();
+        CHECK_EQ(sent(server, "initialize"), (size_t)2);
+        CHECK_EQ(sent(server, "tools/call"), (size_t)2);
+    }
+    {   // About the call and not about the session, which goes on.
+        LocalServer server(100, sessions([&](int id, const std::string&, const std::string&) {
+            return http("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) + ",\"error\":{\"code\":-32002,\"message\":\"No such issue\"}}", 404);
+        }));
+        CHECK_EQ(f.use({endpoint(server.url)}), std::string());
+        for (int i = 0; i < 2; ++i) CHECK_EQ(f.run(kGo).output, std::string("No such issue"));
+        server.stop();
+        CHECK_EQ(sent(server, "initialize"), (size_t)1);
+        CHECK_EQ(sent(server, "tools/call"), (size_t)2);
+    }
+    {   // An answer to this very call: it was read, and perhaps run.
+        LocalServer server(100, sessions([&](int id, const std::string&, const std::string&) {
+            return http("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) + ",\"error\":{\"code\":-32001,\"message\":\"Browser session not found\"}}", 404);
+        }));
+        CHECK_EQ(f.use({endpoint(server.url)}), std::string());
+        CHECK_EQ(f.run(kGo).output, std::string("Browser session not found"));
+        // It may still have been about our session, so the next call opens one.
+        CHECK(has(f.run(kGo).output, "state from earlier calls is gone"));
+        server.stop();
+        CHECK_EQ(sent(server, "tools/call"), (size_t)2);
+        CHECK_EQ(sent(server, "initialize"), (size_t)2);
+    }
+    return "";
+}
+
+TEST(mcp_Http_Lost_Answers_Are_Not_Passed_Off_As_Failures) {
+    McpFixture f;
+    CHECK(f.ok);
+    std::string reply;
+    LocalServer server(100, [&](size_t, const std::string& request) {
+        const int id = (int)message(request).at("id").asInt();
+        if (method(request) == "server/discover") return http(rpc(id, kDiscovered));
+        if (method(request) == "tools/list") return http(rpc(id, R"({"tools":[{"name":"go","inputSchema":{}}]})"));
+        return reply;
+    });
+    CHECK_EQ(f.use({endpoint(server.url)}), std::string());
+    const std::string unknown = "Whether the call took effect is unknown.";
+    // Cut off in the middle, hung up at once, no answer in the stream, a broken gateway, a web page.
+    reply = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 900\r\n\r\nid: 3\ndata:\n\nid: 4\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"resu";
+    auto r = f.run(kGo);
+    CHECK(!r.ok && has(r.output, "the connection broke off before the answer") && has(r.output, unknown));
+    reply = "";
+    CHECK(has(f.run(kGo).output, unknown));
+    reply = http(": nothing\n\n");
+    r = f.run(kGo);
+    CHECK(has(r.output, "hung up without an answer") && has(r.output, unknown));
+    reply = http("<html>Bad gateway</html>", 502, "Content-Type: text/html\r\n");
+    r = f.run(kGo);
+    CHECK(has(r.output, "HTTP 502: an error page") && has(r.output, unknown));
+    reply = http("{\"error\":\"invalid_token\"}");
+    r = f.run(kGo);
+    CHECK(has(r.output, "HTTP 200: {\"error\":\"invalid_token\"}") && has(r.output, unknown));
+    // Refused is refused.
+    reply = http("slow down", 429);
+    r = f.run(kGo);
+    CHECK_EQ(r.output, std::string("HTTP 429: slow down"));
+    server.stop();
+    // The protocol without sessions cannot be asked for the rest.
+    for (const auto& request : server.requests) CHECK(startsWith(request, "POST "));
+    CHECK_EQ(sent(server, "tools/call"), (size_t)6);
+    // Now nobody listens: the request never left, and nothing is unknown.
+    r = f.run(kGo);
+    CHECK(!r.ok && !has(r.output, "unknown"));
+    return "";
+}
+
+TEST(mcp_Http_Broken_Streams_Are_Taken_Up_Again) {
+    McpFixture f;
+    CHECK(f.ok);
+    int asked = 0;
+    LocalServer server(100, sessions([&](int id, const std::string& what, const std::string& request) {
+        if (what == "tools/call")  // event 6 is cut short, so 5 is the last one that arrived
+            return "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 900\r\n\r\nretry: 20\nid: 5\ndata:\n\nid: 6\ndata: {\"jsonrpc\":\"2.0\",\"id\":" +
+                   std::to_string(id) + ",\"resu";
+        if (!startsWith(request, "GET ")) return http("", 202);
+        ++asked;
+        if (asked == 1) return http("id: 7\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n");
+        if (asked == 2) return http("\xef\xbb\xbfid: 8\ndata: [" + rpc(4, said("found again")) + "]\n\n");
+        return http("", 405);
+    }));
+    CHECK_EQ(f.use({endpoint(server.url)}), std::string());
+    CHECK_EQ(f.run(kGo).output, std::string("found again"));
+    auto r = f.run(kGo);  // this time the server keeps nothing
+    CHECK(!r.ok && has(r.output, "Whether the call took effect is unknown."));
+    server.stop();
+    CHECK_EQ(sent(server, "tools/call"), (size_t)2);
+    std::vector<std::string> gets;
+    for (const auto& request : server.requests) if (startsWith(request, "GET ")) gets.push_back(request);
+    CHECK_EQ(gets.size(), (size_t)3);
+    CHECK_EQ(header(gets[0], "Last-Event-ID"), std::string("5"));
+    CHECK_EQ(header(gets[1], "Last-Event-ID"), std::string("7"));
+    CHECK_EQ(header(gets[1], "Mcp-Session-Id"), std::string("s"));
+    CHECK_EQ(header(gets[1], "MCP-Protocol-Version"), std::string("2025-11-25"));
+    CHECK(has(header(gets[1], "Accept"), "text/event-stream"));
+    return "";
+}
+
+TEST(mcp_Http_Answer_Is_Taken_From_A_Stream_That_Stays_Open) {
+    McpFixture f;
+    CHECK(f.ok);
+    LocalServer server(100, sessions([&](int id, const std::string&, const std::string&) {
+        return "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: " + rpc(id, said("here")) + "\n\n";
+    }));
+    CHECK_EQ(f.use({endpoint(server.url)}), std::string());
+    server.lingerMs = 3000;
+    const int64_t start = nowMs();
+    CHECK_EQ(f.run(kGo).output, std::string("here"));
+    CHECK(nowMs() - start < 2000);
+    return "";
+}
+
+TEST(mcp_Http_Server_Can_Ask_And_Tell_While_A_Call_Runs) {
+    McpFixture f;
+    CHECK(f.ok);
+    LocalServer server(100, sessions([&](int id, const std::string& what, const std::string&) {
+        if (what != "tools/call") return http("", 202);
+        return http("data: {\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"ping\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"roots/list\"}\n\n"
+                    "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\ndata: " + rpc(id, said("done")) + "\n\n");
+    }));
+    CHECK_EQ(f.use({endpoint(server.url)}), std::string());
+    CHECK_EQ(f.run(kGo).output, std::string("done"));
+    CHECK_EQ(f.run(kGo).output, std::string("done"));
+    server.stop();
+    CHECK_EQ(sent(server, "tools/list"), (size_t)2);  // its tools had changed
+    size_t pong = 0, refused = 0;
+    for (const auto& request : server.requests) {
+        const json::Value m = message(request);
+        if (m.has("method")) continue;
+        CHECK_EQ(header(request, "Mcp-Session-Id"), std::string("s"));
+        if (m.at("id").asStr() == "p" && m.at("result").isObj()) ++pong;
+        if (m.at("id").asInt() == 9 && m.at("error").at("code").asInt() == -32601) ++refused;
+    }
+    CHECK_EQ(pong, (size_t)2);
+    CHECK_EQ(refused, (size_t)2);
+    return "";
+}
+
+TEST(mcp_Http_Server_Is_Told_When_Nobody_Waits_Any_More) {
+    McpFixture f;
+    CHECK(f.ok);
+    LocalServer server(100, sessions([&](int, const std::string& what, const std::string&) {
+        if (what == "tools/call") std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+        return http("", 202);
+    }));
+    CHECK_EQ(f.use({endpoint(server.url, "\"timeout\":1,")}), std::string());
+    auto r = f.run(kGo);
+    CHECK(!r.ok && has(r.output, "no answer in 1 s") && has(r.output, "unknown"));
+    server.stop();
+    CHECK_EQ(sent(server, "notifications/cancelled"), (size_t)1);
+    const json::Value last = message(server.requests.back());
+    CHECK_EQ(last.at("params").at("requestId").asInt(), message(server.requests[server.requests.size() - 2]).at("id").asInt());
+    return "";
+}
+
+TEST(mcp_Http_Slow_Start_Does_Not_Hide_The_Protocol) {
+    McpFixture f;
+    CHECK(f.ok);
+    bool cold = true;
+    LocalServer server(100, [&](size_t, const std::string& request) {
+        const int id = (int)message(request).at("id").asInt();
+        if (std::exchange(cold, false)) std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+        if (method(request) == "server/discover") return http(rpc(id, kDiscovered));
+        if (method(request) == "tools/list") return http(rpc(id, R"({"tools":[{"name":"go","inputSchema":{}}]})"));
+        return http("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) + ",\"error\":{\"code\":-32601,\"message\":\"no such method\"}}", 404);
+    });
+    CHECK_EQ(f.use({endpoint(server.url, "\"timeout\":1,")}), std::string());
+    auto r = f.run(R"({"server":"web"})");
+    CHECK(r.ok && has(r.output, "web: 1 tool."));
+    CHECK(has(f.env.mcp->status(), "protocol 2026-07-28"));
+    server.stop();
+    CHECK_EQ(sent(server, "server/discover"), (size_t)2);  // nobody waited longer than the user allows
     return "";
 }

@@ -472,11 +472,12 @@ late, crashes or changes its tools never touches the cached prompt prefix.
 
 **Lifetime.** A server starts when first used and stays up until the session
 ends. If it dies, the next call starts it again and tells the model that earlier
-state is gone; the outcome of a call that was under way is reported as unknown,
-and the call is not repeated. Both generations of the protocol work, over
-stdin/stdout and streamable HTTP: stateless requests (2026-07-28) and
-`initialize` sessions (2024-11-05 to 2025-11-25). The older SSE transport does
-not.
+state is gone. A call is repeated only when the server refused it unread. When an
+answer is lost, the rest of the stream is asked for where the server keeps it;
+otherwise the model reads that the outcome is unknown. Both generations of the
+protocol work, over stdin/stdout and streamable HTTP: stateless requests
+(2026-07-28) and `initialize` sessions (2024-11-05 to 2025-11-25). Servers that
+only speak the older HTTP+SSE transport need `mcp-remote` as a bridge, see below.
 
 **Authority.** A server runs in the same sandbox as a bash command, with its own
 grants instead of the model's:
@@ -514,7 +515,8 @@ Keys beyond `command`/`args`/`env`/`cwd` and `url`/`headers`:
 
 `cwd` defaults to the server's home; `"."` is the workspace. Images a server
 returns are shown to the model, other bytes and results over 12,000 bytes are
-saved in session scratch. A server that needs a browser login works through
+saved in session scratch. Structured results are added when the text leaves out
+something they say. A server that needs a browser login works through
 `"command": "npx", "args": ["-y", "mcp-remote", "https://…"]`: `pocket --mcp NAME`
 prints the link, and the login stays in the server's home. Behind a proxy that
 inspects TLS, Node servers need `"NODE_EXTRA_CA_CERTS": "/path/ca.pem"` in `env`.

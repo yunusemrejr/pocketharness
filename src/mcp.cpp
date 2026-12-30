@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <condition_variable>
@@ -20,6 +21,7 @@
 #include <set>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 #include "agent.h"
@@ -38,7 +40,8 @@ constexpr const char* kStateless = "2026-07-28";
 const std::vector<std::string> kSessionVersions = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"};
 constexpr int kHeaderMismatch = -32020, kMissingCapability = -32021, kUnsupportedVersion = -32022, kInvalidParams = -32602;
 constexpr size_t kMessageLimit = 32u << 20;
-constexpr int kQuitMs = 1000;  // for a server to exit once its input ends
+constexpr int kQuitMs = 1000;  // for a server to exit once its input ends, or to hear a goodbye
+constexpr int kConnectSec = 10;
 
 struct Answer {
     json::Value result{};
@@ -46,8 +49,10 @@ struct Answer {
     int code = 0;            // JSON-RPC error code; 0 = the exchange itself failed
     json::Value data{};      // details that came with the error
     int status = 0;          // HTTP status
+    bool own = false;        // it names our request, so somebody has read that
     bool cancelled = false, late = false;
     bool gone = false;       // the server exited, or hung up
+    bool unsent = false;     // it never got the request
 };
 
 // First bytes of a text, cut between characters.
@@ -59,12 +64,12 @@ std::string clip(const std::string& s, size_t bytes) {
 
 Answer answerFrom(json::Value message) {
     Answer a;
-    if (message.at("error").isObj()) {
-        const auto& e = message.at("error");
+    if (const auto& e = message.at("error"); e.isObj() || !e.asStr().empty()) {
         a.code = (int)e.at("code").asInt();
         a.data = e.at("data");
-        a.error = e.at("message").asStr();
+        a.error = e.isStr() ? e.asStr() : e.at("message").asStr();
         if (a.error.empty()) a.error = "error " + std::to_string(a.code);
+        if (!a.data.isNull()) a.error += "\n" + (a.data.isStr() ? a.data.asStr() : json::stringify(a.data));
         return a;
     }
     if (!message.isObj() || !message.has("result")) {
@@ -85,6 +90,29 @@ Answer answerFrom(json::Value message) {
 }
 
 json::Value clientInfo() { return json::Object{{"name", "pocketharness"}, {"version", kVersion}}; }
+
+// A JSON-RPC reply, not a log line or an OAuth error that is JSON as well.
+bool isReply(const json::Value& v) {
+    return !v.has("method") && (v.has("result") || v.at("error").isObj() || (v.has("error") && v.has("jsonrpc")));
+}
+// The id it is for. Some servers return our number as a string.
+long idOf(const json::Value& v) {
+    const auto& id = v.at("id");
+    if (!id.isStr()) return id.asInt(-1);
+    long n = -1;
+    const std::string& s = id.asStr();
+    const auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), n);
+    return error == std::errc() && end == s.data() + s.size() ? n : -1;
+}
+// What to tell a server that asks something of the client. Only those from
+// before kStateless do.
+json::Value replyTo(const json::Value& request) {
+    json::Object reply{{"jsonrpc", "2.0"}, {"id", request.at("id")}};
+    const std::string method = request.at("method").asStr();
+    if (method == "ping") reply["result"] = json::Object{};
+    else reply["error"] = json::Object{{"code", -32601}, {"message", "not supported: " + method}};
+    return reply;
+}
 
 // A server program, for as long as the session needs it. One thread runs
 // spawn(), which does all reading and writing; callers post and wait.
@@ -181,9 +209,9 @@ struct Child {
         std::lock_guard<std::mutex> lock(mu);
         return std::exchange(stale, false);
     }
-    std::string logTail() {
+    std::string lastLog() {
         std::lock_guard<std::mutex> lock(mu);
-        return trim(log.size() > 1000 ? log.substr(log.size() - 1000) : log);
+        return log;
     }
     void clearLog() {
         std::lock_guard<std::mutex> lock(mu);
@@ -216,37 +244,29 @@ private:
         changed.notify_all();
     }
     void heed(std::string_view line) {
-        auto message = json::parse(line);
-        if (!message.ok || (!message.value.isObj() && !message.value.isArr())) {
-            if (!trim(line).empty()) note(std::string(line) + "\n");  // a stray print, not the protocol
-            return;
-        }
-        if (message.value.isArr()) {
+        auto message = json::parseWire(line);
+        if (message.ok && message.value.isArr()) {
             for (auto& one : message.value.asArr()) heed(one);
-        } else {
-            heed(message.value);
+        } else if (!message.ok || !heed(message.value)) {
+            if (!trim(line).empty()) note(std::string(line) + "\n");  // a stray print, not the protocol
         }
     }
-    void heed(json::Value& message) {
-        const auto& id = message.at("id");
-        if (!message.at("method").isStr()) {
-            const long n = id.asInt(-1);
-            if (awaited.count(n)) {
-                answers[n] = std::move(message);
-                changed.notify_all();
-            }
-            return;
+    bool heed(json::Value& message) {
+        if (message.at("method").isStr()) {
+            if (message.at("id").isNull()) stale = stale || message.at("method").asStr() == "notifications/tools/list_changed";
+            else post(replyTo(message));
+            return true;
         }
-        const std::string method = message.at("method").asStr();
-        if (id.isNull()) {
-            stale = stale || method == "notifications/tools/list_changed";
-            return;
+        if (!isReply(message)) return false;
+        long id = idOf(message);
+        // An error for nobody is about the oldest request without an answer.
+        if (message.at("id").isNull() && !message.at("error").isNull())
+            for (long n : awaited) if (!answers.count(n)) { id = n; break; }
+        if (awaited.count(id)) {
+            answers[id] = std::move(message);
+            changed.notify_all();
         }
-        // Only servers from before kStateless ask the client anything.
-        json::Object reply{{"jsonrpc", "2.0"}, {"id", id}};
-        if (method == "ping") reply["result"] = json::Object{};
-        else reply["error"] = json::Object{{"code", -32601}, {"message", "not supported: " + method}};
-        post(reply);
+        return true;
     }
 };
 
@@ -274,19 +294,29 @@ struct TypeText {
         return *s;
     }
 
+    // The schema itself and those it takes everything from.
+    void parts(const json::Value& schema, std::vector<const json::Value*>& out) const {
+        if (out.size() >= 32) return;
+        out.push_back(&schema);
+        if (const json::Value& target = deref(schema); &target != &schema) parts(target, out);
+        for (const auto& one : schema.at("allOf").asArr()) parts(one, out);
+    }
+
     // "a: string, b?: integer": required ones first, in the server's order.
     std::string fields(const json::Value& object, int depth) {
-        const auto& properties = object.at("properties");
-        if (!properties.isObj()) return "";
-        std::vector<std::string> out, required;
-        for (const auto& name : object.at("required").asArr())
-            if (properties.has(name.asStr())) {
-                required.push_back(name.asStr());
-                out.push_back(name.asStr() + ": " + type(properties.at(name.asStr()), depth));
-            }
-        for (const auto& [name, schema] : properties.asObj())
-            if (std::find(required.begin(), required.end(), name) == required.end())
-                out.push_back(name + "?: " + type(schema, depth));
+        std::vector<const json::Value*> from;
+        parts(object, from);
+        std::vector<std::string> out;
+        std::set<std::string> done;
+        auto add = [&](const std::string& name, const char* colon) {
+            for (const auto* part : from)
+                if (part->at("properties").has(name)) {
+                    if (done.insert(name).second) out.push_back(name + colon + type(part->at("properties").at(name), depth));
+                    return;
+                }
+        };
+        for (const auto* part : from) for (const auto& name : part->at("required").asArr()) add(name.asStr(), ": ");
+        for (const auto* part : from) for (const auto& [name, schema] : part->at("properties").asObj()) add(name, "?: ");
         return join(out, ", ");
     }
 
@@ -304,26 +334,55 @@ struct TypeText {
                 if (any.size() == 16) { any.push_back("..."); break; }
                 add(json::stringify(value));
             }
-            return join(any, "|");
+            return any.empty() ? "null" : join(any, "|");
         }
+        const std::string own = depth > 0 ? fields(schema, depth - 1) : "";
         for (const char* key : {"anyOf", "oneOf"})
-            for (const auto& one : s.at(key).asArr()) add(type(one, depth));
+            for (const auto& one : s.at(key).asArr()) {
+                if (own.empty()) add(type(one, depth));
+                // Next to fields of their own, others only say which go together.
+                else if (const std::string more = fields(one, depth - 1); !more.empty()) add("{" + more + "}");
+            }
+        if (!own.empty()) return "{" + own + "}" + (any.empty() ? "" : " & (" + join(any, "|") + ")");
+        for (const auto& one : s.at("allOf").asArr())
+            if (const std::string text = any.empty() ? type(one, depth) : "any"; text != "any") add(text);
         if (any.empty()) {
             std::vector<std::string> names;
             for (const auto& name : s.at("type").asArr()) names.push_back(name.asStr());
             if (names.empty()) names = {s.at("type").isStr() ? s.at("type").asStr() : s.has("properties") ? "object" : "any"};
             for (const auto& name : names) {
-                if (name == "array" && depth >= 0) {
-                    const std::string item = s.has("items") ? type(s.at("items"), depth - 1) : "any";
-                    add((item.find('|') == std::string::npos ? item : "(" + item + ")") + "[]");
-                } else if (name == "object" && depth > 0 && !s.at("properties").asObj().empty()) {
-                    add("{" + fields(s, depth - 1) + "}");
-                } else add(name);
+                if (name != "array" || depth < 0) { add(name); continue; }
+                const std::string item = s.has("items") ? type(s.at("items"), depth - 1) : "any";
+                add((item.find('|') == std::string::npos ? item : "(" + item + ")") + "[]");
             }
         }
         return any.empty() ? "null" : join(any, "|");
     }
 };
+
+// Every word in the values of `v`, until `use` returns false.
+bool eachWord(const json::Value& v, const std::function<bool(const std::string&)>& use) {
+    if (v.isNull()) return true;
+    if (v.isArr()) return std::all_of(v.asArr().begin(), v.asArr().end(), [&](const auto& one) { return eachWord(one, use); });
+    if (v.isObj()) return std::all_of(v.asObj().begin(), v.asObj().end(), [&](const auto& field) { return eachWord(field.second, use); });
+    const std::string s = v.isStr() ? v.asStr() : json::stringify(v);
+    auto inWord = [](char c) { return isalnum((unsigned char)c) || (unsigned char)c >= 0x80; };
+    for (size_t i = 0, end; i < s.size(); i = end + 1) {
+        for (end = i; end < s.size() && inWord(s[end]); ++end) {}
+        if (end > i && !use(s.substr(i, end - i))) return false;
+    }
+    return true;
+}
+// Whether `text` leaves out something of `data`. Most servers send the same
+// thing in both forms, and the model should not have to read it twice.
+bool addsTo(const std::vector<std::string>& text, const json::Value& data) {
+    std::unordered_set<std::string> known;
+    for (const auto& part : text) {
+        const auto parsed = json::parseWire(part);
+        eachWord(parsed.ok ? parsed.value : json::Value(part), [&](const std::string& word) { known.insert(word); return true; });
+    }
+    return !eachWord(data, [&](const std::string& word) { return known.count(word) > 0; });
+}
 
 // One line of a description, `cap` bytes at most.
 std::string oneLine(const std::string& text, size_t cap) {
@@ -341,7 +400,7 @@ std::string oneLine(const std::string& text, size_t cap) {
 }
 
 struct Tool {
-    std::string name, description;
+    std::string name, description, signature;
     json::Value schema{};
     std::vector<std::pair<std::string, std::vector<std::string>>> mirrored{};  // header suffix, path of the argument
     bool destructive = false;
@@ -420,7 +479,9 @@ std::string headerValue(const std::string& v) {
 }  // namespace
 
 std::string mcpSignature(const std::string& name, const json::Value& inputSchema) {
-    return name + "(" + TypeText{inputSchema}.fields(inputSchema, 2) + ")";
+    // The usual schema is one list of fields, and needs no braces in a call.
+    const std::string fields = TypeText{inputSchema}.fields(inputSchema, 2), whole = TypeText{inputSchema, 401}.type(inputSchema, 3);
+    return name + "(" + (whole.find('{') == std::string::npos || whole == "{" + fields + "}" ? fields : whole) + ")";
 }
 
 // ---------------------------------------------------------------------------
@@ -474,22 +535,51 @@ struct McpConnection {
         child->post(message);
         return lastId;
     }
-    void notify(ToolEnv& env, const std::string& method, const json::Object& params) {
-        if (child) child->post(envelope(method, params));
-        else (void)http(env, method, params, {}, 10000, false);
+    // Everything about a request to the endpoint but its body.
+    HttpCall request(long limitMs, std::atomic<bool>* cancel) const {
+        HttpCall call;
+        call.url = url;
+        call.headers = headers;
+        call.headers.push_back("Accept: application/json, text/event-stream");
+        if (!version.empty()) call.headers.push_back("MCP-Protocol-Version: " + version);
+        if (!session.empty()) call.headers.push_back("Mcp-Session-Id: " + session);
+        call.timeoutMs = limitMs;
+        call.connectTimeoutSec = kConnectSec;
+        call.limit = kMessageLimit;
+        call.cancel = cancel;
+        return call;
     }
+    // Something without an answer: a notification, or our reply to the server.
+    void tell(const json::Value& message, long limitMs, std::atomic<bool>* cancel) {
+        if (child) return child->post(message);
+        HttpCall call = request(limitMs, cancel);
+        call.headers.push_back("Content-Type: application/json");
+        call.body = json::stringify(message);
+        (void)httpCall(call);
+    }
+    // Nobody waits for request `id` any more. Without a session, hanging up
+    // has said so already.
+    void giveUp(long id, bool cancelled) {
+        if (child || !stateless)
+            tell(envelope("notifications/cancelled", {{"requestId", id}, {"reason", cancelled ? "cancelled by the user" : "timed out"}}), kQuitMs, nullptr);
+    }
+
     Answer ask(ToolEnv& env, const std::string& method, const json::Object& params,
                const std::vector<std::string>& extra = {}, long timeoutMs = 0) {
         if (timeoutMs <= 0) timeoutMs = cfg.timeoutSec * 1000;
         if (!child) {
-            Answer a = http(env, method, params, extra, timeoutMs, true);
-            // The server dropped our session. Nothing was executed, so the
-            // request can be repeated in a new one.
-            if (a.status == 404 && open && !session.empty()) {
+            Answer a = http(env, method, params, extra, timeoutMs);
+            // 404 means that the server dropped our session; some say 400 or
+            // 401. It has then run nothing, and the request can be repeated in a
+            // new session, unless what refused it did read it.
+            const bool named = (a.status == 400 || a.status == 401 || a.status == 404) &&
+                               toLower(a.error.substr(0, a.error.find('\n'))).find("session") != std::string::npos;
+            if (open && !session.empty() && (named || (a.status == 404 && !a.own))) {
                 session.clear();
                 expired = true;
+                if (a.own) return a;
                 a.error = connect(env);
-                if (a.error.empty()) a = http(env, method, params, extra, timeoutMs, true);
+                if (a.error.empty()) a = http(env, method, params, extra, timeoutMs);
             }
             return a;
         }
@@ -497,75 +587,118 @@ struct McpConnection {
         Answer a = child->wait(id, timeoutMs, env.cancel, {});
         if (a.late || a.cancelled) {
             child->forget(id);
-            if (method != "initialize")
-                notify(env, "notifications/cancelled", {{"requestId", id}, {"reason", a.cancelled ? "cancelled by the user" : "timed out"}});
+            giveUp(id, a.cancelled);
         }
         return a;
     }
 
     Answer http(ToolEnv& env, const std::string& method, const json::Object& params,
-                const std::vector<std::string>& extra, long timeoutMs, bool wantAnswer) {
+                const std::vector<std::string>& extra, long timeoutMs) {
         json::Value message = envelope(method, params);
-        if (wantAnswer) message.asObj()["id"] = ++lastId;
-        const long id = lastId;
-        HttpCall call;
-        call.url = url;
-        call.headers = headers;
-        call.headers.insert(call.headers.end(), {"Content-Type: application/json", "Accept: application/json, text/event-stream"});
-        if (!version.empty()) call.headers.push_back("MCP-Protocol-Version: " + version);
+        const long id = ++lastId;
+        message.asObj()["id"] = id;
+        const int64_t deadline = nowMs() + timeoutMs;
+        HttpCall call = request(timeoutMs, env.cancel);
+        call.headers.push_back("Content-Type: application/json");
         if (stateless) call.headers.push_back("Mcp-Method: " + method);
-        if (!session.empty()) call.headers.push_back("Mcp-Session-Id: " + session);
         call.headers.insert(call.headers.end(), extra.begin(), extra.end());
         call.body = json::stringify(message);
-        call.timeoutMs = timeoutMs;
-        call.connectTimeoutSec = 10;
-        call.limit = kMessageLimit;
-        call.cancel = env.cancel;
-        // The reply is one JSON object or an event stream that ends with it.
+
+        // The reply is one JSON object, or an event stream that ends with it.
         // Reading stops there: some servers leave the stream open.
         json::Value found;
-        auto take = [&](json::Value& v) {
-            // OAuth errors look similar: {"error":"invalid_token"}.
-            const bool failed = v.at("error").isObj(), answers = v.isObj() && !v.has("method") && (v.has("result") || failed);
-            if (answers && (v.at("id").asInt(-1) == id || (v.at("id").isNull() && failed))) found = std::move(v);
+        bool own = false;
+        auto takeOne = [&](json::Value& v) {
+            if (v.at("method").isStr()) {
+                if (v.at("method").asStr() == "notifications/tools/list_changed") listed = false;
+                if (!v.at("id").isNull() && !stateless) tell(replyTo(v), 10000, env.cancel);
+            } else if (isReply(v) && (idOf(v) == id || (v.at("id").isNull() && !v.at("error").isNull()))) {
+                own = idOf(v) == id;
+                found = std::move(v);
+            }
             return found.isObj();
         };
+        auto take = [&](json::Value& v) {
+            return v.isArr() ? std::any_of(v.asArr().begin(), v.asArr().end(), takeOne) : takeOne(v);
+        };
         std::string carry;
+        SseCursor cursor;
         bool begun = false, events = false;
         auto listen = [&](std::string_view chunk) {
-            for (const auto& data : sseSplit(chunk, carry))
-                if (auto v = json::parse(data); v.ok && take(v.value)) return true;
+            for (const auto& data : sseSplit(chunk, carry, &cursor))
+                if (auto v = json::parseWire(data); v.ok && take(v.value)) return true;
             return false;
         };
         call.onBody = [&](std::string_view chunk) {
             if (!begun) {
-                size_t first = chunk.find_first_not_of(" \r\n\t");
+                const size_t first = chunk.find_first_not_of(" \r\n\t\xef\xbb\xbf");  // or a byte-order mark
                 if (first == std::string_view::npos) return true;
                 begun = true;
                 events = chunk[first] != '{' && chunk[first] != '[';
+                chunk.remove_prefix(first);
             }
             return !events || !listen(chunk);
         };
+        // The last event may lack its blank line. When it was cut short instead,
+        // it has to be asked for again.
+        auto finish = [&] {
+            const SseCursor before = cursor;
+            if (events && !found.isObj()) listen("\n\n");
+            cursor = before;
+        };
         HttpReply r = httpCall(call);
-        if (events && !found.isObj()) listen("\n\n");  // a last event without its blank line
-        Answer a;
+        finish();
         if (!events && !found.isObj())
-            if (auto body = json::parse(r.body); body.ok) {
-                if (body.value.isArr()) { for (auto& one : body.value.asArr()) if (take(one)) break; }
-                else take(body.value);
+            if (auto body = json::parseWire(r.body); body.ok) take(body.value);
+        const bool stream = events && startsWith(toLower(httpHeader(r.headers, "content-type")), "text/event-stream");
+        if (method == "initialize" && r.status == 200) session = httpHeader(r.headers, "mcp-session-id");
+        // The stream may end before the answer, by accident or because the
+        // server would rather be asked for the rest. One that numbers its
+        // events keeps it for a while.
+        for (int misses = 0; !found.isObj() && !stateless && !cursor.lastId.empty() && !r.cancelled && misses < 3;) {
+            const long pause = std::max(100L, cursor.retryMs), left = (long)(deadline - nowMs()) - pause;
+            if (left <= 0 || !sleepCancellable(pause, env.cancel)) {
+                r.cancelled = left > 0;
+                r.timedOut = left <= 0;
+                break;
             }
-        if (found.isObj()) a = answerFrom(std::move(found));
-        else if (r.cancelled) a.error = "cancelled";
-        else if (r.timedOut) a.error = "no answer in " + std::to_string(timeoutMs / 1000) + " s";
-        else if (!r.error.empty()) a.error = r.error;
-        else if (r.status >= 300 && r.status < 400)
-            a.error = "HTTP " + std::to_string(r.status) + ": the endpoint moved to " + httpHeader(r.headers, "location") +
-                      "; set that as its url";
-        else if (r.status >= 400 || (wantAnswer && !events))
-            a.error = "HTTP " + std::to_string(r.status) + (r.body.empty() ? ": no answer" : ": " + clip(trim(r.body), 400));
-        else if (wantAnswer) {
+            HttpCall rest = request(left, env.cancel);
+            rest.headers.push_back("Last-Event-ID: " + cursor.lastId);
+            rest.onBody = call.onBody;
+            begun = false;
+            const HttpReply more = httpCall(rest);
+            finish();
+            r.cancelled = more.cancelled;
+            r.timedOut = more.timedOut && !more.unsent;
+            if (more.status >= 300) break;  // it keeps nothing
+            misses = more.status ? 0 : misses + 1;
+        }
+
+        Answer a;
+        if (found.isObj()) {
+            a = answerFrom(std::move(found));
+            a.own = own;
+        } else if (r.cancelled) {
+            a.error = "cancelled";
+        } else if (r.unsent) {
+            a.error = r.error;
+        } else if (r.timedOut) {
+            a.late = true;
+            a.error = "no answer in " + std::to_string(timeoutMs / 1000) + " s";
+        } else if (r.status == 0 || (r.status < 300 && !r.error.empty())) {
+            a.gone = true;
+            a.error = r.tooLarge ? r.error : "the connection broke off before the answer (" + r.error + ")";
+        } else if (r.status < 300 && stream) {
             a.gone = true;
             a.error = "the server hung up without an answer";
+        } else {
+            a.gone = r.status < 300 || r.status >= 500;  // a gateway may have passed it on before it failed
+            const std::string moved = r.status >= 300 && r.status < 400 ? httpHeader(r.headers, "location") : "",
+                              body = clip(hide(trim(r.body.substr(0, 4000))), 400);
+            const bool page = toLower(httpHeader(r.headers, "content-type")).find("html") != std::string::npos;
+            a.error = "HTTP " + std::to_string(r.status) + ": " +
+                      (!moved.empty() ? "the endpoint moved to " + moved + "; set that as its url" :
+                       page ? r.status < 300 ? "a web page, not an MCP endpoint" : "an error page" : body.empty() ? "no answer" : body);
         }
         if (r.status == 401 || r.status == 403) {
             if (!startsWith(a.error, "HTTP ")) a.error = "HTTP " + std::to_string(r.status) + ": " + a.error;
@@ -574,8 +707,8 @@ struct McpConnection {
         }
         a.status = r.status;
         a.cancelled = r.cancelled;
-        a.late = r.timedOut;
-        if (method == "initialize" && a.error.empty()) session = httpHeader(r.headers, "mcp-session-id");
+        a.unsent = r.unsent;
+        if (open && (a.late || a.cancelled)) giveUp(id, a.cancelled);
         return a;
     }
 
@@ -630,6 +763,8 @@ struct McpConnection {
             grantNamed(grants->readRoots, expandHome(arg.substr(value)), false);
         }
         o.workdir = cfg.cwd.empty() ? home : cfg.cwd == "." ? env.workspace : expandHome(cfg.cwd);
+        struct stat st;
+        if (stat(o.workdir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return "cwd: no such directory: " + o.workdir;
         o.env = buildChildEnv({}, env.workspace, env.sessionTmp, home, grants.get());
         auto set = [&](const std::string& name, const std::string& value) {
             std::erase_if(o.env, [&](const std::string& e) { return startsWith(e, name + "="); });
@@ -679,52 +814,77 @@ struct McpConnection {
     std::string agree(ToolEnv& env) {
         // `npx` and `uvx` may first have to download the server.
         const long patience = std::max(cfg.timeoutSec, 60L) * 1000;
-        int shown = 0;
+        int shown[2] = {0, 0};
         auto heard = [&](const std::string& text) {
-            for (const auto& line : splitLines(text))
-                if (!trim(line).empty() && ++shown <= 12) say(env, hide(clip(trim(line), 400)));
+            for (const auto& line : splitLines(text)) {
+                const std::string said = trim(hide(line));
+                const bool link = said.find("://") != std::string::npos;  // perhaps the one to sign in at
+                if (!said.empty() && ++shown[link] <= 12) say(env, clip(said, link ? 4000 : 400));
+            }
         };
-        auto isStateless = [&](const Answer& a) {
-            for (const auto& v : a.result.at("supportedVersions").asArr()) if (v.asStr() == kStateless) return true;
-            return false;
+        long sent = 0;
+        auto put = [&](const std::string& method, const json::Object& params, long limitMs) {
+            if (!child) return ask(env, method, params, {}, limitMs);
+            return child->wait(sent = post(method, params), limitMs, env.cancel, heard);
         };
-        stateless = true;
-        version = kStateless;
-        long probe = 0;
-        Answer a;
-        if (child) a = child->wait(probe = post("server/discover", {}), 3000, env.cancel, heard);
-        else a = ask(env, "server/discover", {}, {}, patience);
-        if (a.cancelled) return "cancelled";
-        if (a.error.empty() && isStateless(a)) {
+        auto discover = [&](long limitMs) {
+            stateless = true;
+            version = kStateless;
+            return put("server/discover", {}, limitMs);
+        };
+        auto settled = [&](const Answer& a) {
+            const auto& speaks = a.result.at("supportedVersions").asArr();
+            if (!a.error.empty() || std::none_of(speaks.begin(), speaks.end(), [](const auto& v) { return v.asStr() == kStateless; })) return false;
+            stateless = true;
+            version = kStateless;
             about = a.result.at("instructions").asStr();
-            return "";
-        }
+            return true;
+        };
+        Answer a = discover(child ? 3000 : std::min(cfg.timeoutSec, 15L) * 1000);
+        long probe = child ? sent : 0;
+        const bool slow = a.late;
+        if (a.cancelled) return "cancelled";
+        if (settled(a)) return "";
         json::Array offered = a.code == kUnsupportedVersion ? a.data.at("supported").asArr() : a.result.at("supportedVersions").asArr();
         if (!offered.empty() && std::none_of(offered.begin(), offered.end(), [](const auto& v) {
                 return std::find(kSessionVersions.begin(), kSessionVersions.end(), v.asStr()) != kSessionVersions.end(); }))
             return "no protocol version in common: it speaks " + json::stringify(offered);
-        if (a.code == kHeaderMismatch || a.code == kMissingCapability) return a.error;
-        if (!child && (a.status == 0 || a.status == 401 || a.status == 403)) return a.error;
-        if (child && a.gone) {  // some old servers quit when the first message is not `initialize`
+        if ((a.code == kHeaderMismatch && a.status == 400) || a.code == kMissingCapability) return a.error;
+        if (!child && (a.unsent || a.status == 401 || a.status == 403)) return a.error;
+
+        auto hello = [&](const std::string& wanted) {
+            stateless = false;
+            version.clear();
+            session.clear();
+            // No capabilities. Offering the workspace as a root would make servers
+            // drop the directories that the user's settings give them.
+            return put("initialize", {{"protocolVersion", wanted}, {"capabilities", json::Object{}}, {"clientInfo", clientInfo()}}, patience);
+        };
+        auto restart = [&] {
             child.reset();
             probe = 0;
-            if (std::string error = launch(env); !error.empty()) return error;
+            return launch(env);
+        };
+        // Some old servers quit when the first message is not `initialize`, at
+        // once or, when they are slow to start, as soon as they read it.
+        if (child && a.gone)
+            if (std::string error = restart(); !error.empty()) return error;
+        Answer b = hello(kSessionVersions[0]);
+        if (probe && b.gone) {
+            if (std::string error = restart(); !error.empty()) return error;
+            b = hello(kSessionVersions[0]);
         }
-
-        stateless = false;
-        version.clear();
-        // No capabilities. Offering the workspace as a root would make servers
-        // drop the directories that the user's settings give them.
-        const json::Object hello{{"protocolVersion", kSessionVersions[0]}, {"capabilities", json::Object{}}, {"clientInfo", clientInfo()}};
-        Answer b = child ? child->wait(post("initialize", hello), patience, env.cancel, heard)
-                         : ask(env, "initialize", hello, {}, patience);
+        // Instead of making a counter-offer, a server may refuse ours with a list.
+        if (b.code == kInvalidParams) {
+            const json::Array speaks = b.data.at("supported").asArr();
+            for (const auto& known : kSessionVersions)
+                if (std::any_of(speaks.begin(), speaks.end(), [&](const auto& v) { return v.asStr() == known; })) { b = hello(known); break; }
+        }
         if (!b.error.empty()) {
-            if (probe && !b.gone && !b.cancelled && isStateless(a = child->wait(probe, 0, nullptr, {}))) {
-                stateless = true;  // not old, only slow to start
-                version = kStateless;
-                about = a.result.at("instructions").asStr();
-                return "";
-            }
+            // Not old, only slow to start.
+            if (slow && !b.gone && !b.cancelled && (child || !b.late) && settled(child ? child->wait(probe, 0, nullptr, {}) : discover(patience))) return "";
+            if (!child && (b.status == 404 || b.status == 405))
+                b.error += "\nIt takes no MCP messages there. Servers with the older HTTP+SSE transport need a bridge: run `npx -y mcp-remote URL` as the command";
             return b.error;
         }
         if (probe) child->forget(probe);
@@ -732,18 +892,14 @@ struct McpConnection {
         if (std::find(kSessionVersions.begin(), kSessionVersions.end(), version) == kSessionVersions.end())
             return "no protocol version in common: it speaks \"" + clip(version, 60) + "\"";
         about = b.result.at("instructions").asStr();
-        notify(env, "notifications/initialized", {});
+        tell(envelope("notifications/initialized", {}), 10000, env.cancel);
         return "";
     }
 
     void end() {
         if (!session.empty() && open) {
-            HttpCall call;
-            call.url = url;
+            HttpCall call = request(kQuitMs, nullptr);
             call.method = "DELETE";
-            call.headers = headers;
-            call.headers.insert(call.headers.end(), {"Mcp-Session-Id: " + session, "MCP-Protocol-Version: " + version});
-            call.timeoutMs = kQuitMs;
             (void)httpCall(call);
         }
         child.reset();
@@ -752,16 +908,25 @@ struct McpConnection {
     }
 
     std::string lastWords() const {
-        const std::string log = child->logTail();
+        std::string log = trim(hide(child->lastLog()));
+        if (size_t from = log.size() - std::min<size_t>(log.size(), 1000)) {
+            while (from < log.size() && ((unsigned char)log[from] & 0xc0) == 0x80) ++from;
+            log.erase(0, from);
+        }
         return log.empty() ? "" : "\nIts last output:\n" + log + confinement(log);
     }
-    // What to do about it, when `text` shows that the server ran into its sandbox.
+    // What to do about it, when `text` shows that the server ran into its
+    // sandbox. Web APIs deny permissions as well, but not on a path.
     std::string confinement(const std::string& text) const {
-        const std::string lower = toLower(text.substr(0, 4000));
-        for (const char* sign : {"permission denied", "eacces", "eperm", "operation not permitted", "read-only file system"})
-            if (child && lower.find(sign) != std::string::npos)
+        if (!child) return "";
+        for (const auto& line : splitLines(toLower(text.substr(0, 4000)))) {
+            auto says = [&](const char* sign) { return line.find(sign) != std::string::npos; };
+            const bool path = says(" /") || says("'/") || says("\"/");
+            if (says("eacces") || says("eperm") || says("read-only file system") || says("[errno 13]") || says("os error 13") ||
+                (path && (says("permission denied") || says("operation not permitted"))))
                 return "\n[this server can use the workspace and its private home, and read what its settings name; the user can "
                        "grant more with allow_read and allow_write in its entry of " + userConfigPath() + "]";
+        }
         return "";
     }
 
@@ -795,10 +960,11 @@ struct McpConnection {
     }
     std::string refresh(ToolEnv& env) {
         std::vector<Tool> found;
+        std::set<std::string> names, cursors;
         json::Object params;
         for (int page = 0; page < 200; ++page) {
             Answer a = ask(env, "tools/list", params);
-            if (!a.error.empty()) return "cannot list its tools: " + hide(a.error);
+            if (!a.error.empty()) return "cannot list its tools: " + hide(a.error) + (a.gone && child ? lastWords() : "");
             for (const auto& t : a.result.at("tools").asArr()) {
                 Tool tool;
                 tool.name = t.at("name").asStr();
@@ -806,17 +972,18 @@ struct McpConnection {
                 if (tool.description.empty()) tool.description = t.at("title").asStr();
                 tool.schema = t.at("inputSchema").isObj() ? t.at("inputSchema") : json::Value(json::Object{});
                 tool.destructive = t.at("annotations").at("destructiveHint").asBool() && !t.at("annotations").at("readOnlyHint").asBool();
-                if (tool.name.empty() || (!cfg.tools.empty() && !matches(cfg.tools, tool.name))) continue;
+                if (tool.name.empty() || !names.insert(tool.name).second || (!cfg.tools.empty() && !matches(cfg.tools, tool.name))) continue;
                 std::vector<std::string> path;
                 if (!child && stateless && (!collectMirrored(tool.schema, path, tool) ||
                                             tool.mirrored.size() != countAnnotations(tool.schema))) {
                     say(env, "ignoring tool " + tool.name + ": invalid x-mcp-header in its schema");
                     continue;
                 }
+                tool.signature = mcpSignature(tool.name, tool.schema);
                 found.push_back(std::move(tool));
             }
             const auto& next = a.result.at("nextCursor");
-            if (!next.isStr()) break;  // "" is a cursor as well
+            if (!next.isStr() || !cursors.insert(next.asStr()).second) break;  // "" is a cursor as well, once
             params["cursor"] = next;
         }
         tools = std::move(found);
@@ -839,7 +1006,7 @@ struct McpConnection {
         for (size_t cap : {1500, 600, 250, 120, 60, 0}) {
             std::string text = head;
             for (const auto& tool : tools) {
-                text += "- " + mcpSignature(tool.name, tool.schema);
+                text += "- " + tool.signature;
                 if (cap && !tool.description.empty()) text += ": " + oneLine(tool.description, cap);
                 text += "\n";
             }
@@ -856,8 +1023,9 @@ struct McpConnection {
     }
 
     std::string describe(const Tool& tool) const {
-        std::string text = cfg.name + " " + mcpSignature(tool.name, tool.schema) + "\n" + trim(tool.description);
-        return text + "\nargs schema: " + json::stringify(tool.schema);
+        std::string schema = json::stringify(tool.schema);
+        if (schema.size() > kWireToolCap / 2) schema = "\n" + json::stringify(tool.schema, true);  // for a file, read by lines
+        return cfg.name + " " + tool.signature + "\n" + trim(tool.description) + "\nargs schema: " + schema;
     }
 
     std::vector<std::string> callHeaders(const Tool& tool, const json::Value& args) const {
@@ -879,7 +1047,7 @@ struct McpConnection {
         const std::string text = json::stringify(args), label = "mcp " + cfg.name + " " + name + " " + text;
         if (tool->destructive && !matches(cfg.autoApprove, name)) {
             const std::string reason = "the MCP server marks this tool as destructive";
-            const bool approved = env.interactive && env.askApproval ? env.askApproval(clip(label, 8000), reason) : env.allowDestructive;
+            const bool approved = env.interactive && env.askApproval ? env.askApproval(label, reason) : env.allowDestructive;
             if (approved && !(env.interactive && env.askApproval))
                 fprintf(stderr, "pocket: destructive tool allowed by --allow-destructive: %s\n", clip(label, 200).c_str());
             if (!approved)
@@ -889,7 +1057,7 @@ struct McpConnection {
         if (env.onEvent) env.onEvent(clip(label, 300));
         const json::Object params{{"name", name}, {"arguments", args}};
         Answer a = ask(env, "tools/call", params, callHeaders(*tool, args));
-        if (a.code == kHeaderMismatch) {  // refused unread: the list we have is out of date
+        if (a.code == kHeaderMismatch && stateless && a.status == 400) {  // refused unread: the list we have is out of date
             if (std::string error = refresh(env); !error.empty()) return {false, error};
             tool = find(name);
             if (!tool) return {false, name + ": the server no longer offers it"};
@@ -897,8 +1065,25 @@ struct McpConnection {
         }
         if (a.error.empty()) return render(env, a.result);
         if (a.code == kInvalidParams) return {false, hide(a.error) + "\n" + hide(describe(*tool))};
-        if (a.gone || a.late) a.error += ". Whether the call took effect is unknown." + (a.gone && child ? lastWords() : "");
+        if (a.gone || a.late) a.error += "\nWhether the call took effect is unknown." + (a.gone && child ? lastWords() : "");
         return {false, hide(a.error)};
+    }
+
+    // A file for what does not fit a tool result, or is no text. The name
+    // follows from the content, so equal results stay equal. "" = no luck.
+    static std::string keep(const ToolEnv& env, const std::string& bytes, const std::string& ext) {
+        char name[32];
+        snprintf(name, sizeof name, "mcp-%016zx.", std::hash<std::string>{}(bytes));
+        const std::string path = env.sessionTmp + "/" + name + ext;
+        return access(path.c_str(), F_OK) == 0 || writeNewFile(path, bytes).ok ? "$TMPDIR/" + std::string(name) + ext : "";
+    }
+    // Most tools cannot be asked for less, so all of a long text is in a file.
+    static std::string fit(const ToolEnv& env, std::string text) {
+        if (text.size() <= kWireToolCap) return text;
+        if (const std::string file = keep(env, text, "txt"); !file.empty())
+            text = "[" + std::to_string(text.size()) + " bytes, shortened below; all of it is in " + file + "]\n" + text;
+        const size_t cap = env.cfg ? (size_t)env.cfg->outputLimitBytes : 262144;
+        return text.size() <= cap ? text : clip(text, cap) + "\n[... output truncated ...]\n";
     }
 
     ToolResult render(ToolEnv& env, const json::Value& result) {
@@ -907,13 +1092,7 @@ struct McpConnection {
             if (!out.empty() && out.back() != '\n') out += '\n';
             out += text;
         };
-        // The name follows from the content, so equal results stay equal.
-        auto keep = [&](const std::string& bytes, const std::string& ext) -> std::string {
-            char name[32];
-            snprintf(name, sizeof name, "mcp-%016zx.", std::hash<std::string>{}(bytes));
-            const std::string path = env.sessionTmp + "/" + name + ext;
-            return access(path.c_str(), F_OK) == 0 || writeNewFile(path, bytes).ok ? "$TMPDIR/" + std::string(name) + ext : "";
-        };
+        std::vector<std::string> said;
         // Bytes the model cannot read as text go to a file it can work with.
         auto save = [&](const std::string& b64, const std::string& mime) {
             std::string bytes;
@@ -925,34 +1104,31 @@ struct McpConnection {
             }
             std::string ext = mime.substr(std::min(mime.size(), mime.find('/') + 1));
             ext = ext.substr(0, ext.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789"));
-            const std::string file = keep(bytes, ext.empty() ? "bin" : ext);
+            const std::string file = keep(env, bytes, ext.empty() ? "bin" : ext);
             return "[" + clip(mime, 80) + ", " + std::to_string(bytes.size()) + " bytes" +
                    (file.empty() ? ", could not be saved" : ": saved as " + file) + "]";
         };
-        for (const auto& c : result.at("content").asArr()) {
-            const std::string type = c.at("type").asStr();
-            if (type == "text") add(c.at("text").asStr());
+        const auto& content = result.at("content");
+        const json::Array only = content.isArr() || content.isNull() ? json::Array{} : json::Array{content};
+        for (const auto& c : content.isArr() ? content.asArr() : only) {
+            const std::string type = c.isStr() ? "text" : c.at("type").asStr();
+            if (type == "text") add(said.emplace_back(c.isStr() ? c.asStr() : c.at("text").asStr()));
             else if (type == "image" || type == "audio") add(save(c.at("data").asStr(), c.at("mimeType").asStr()));
             else if (type == "resource") {
                 const auto& r = c.at("resource");
                 add("[" + r.at("uri").asStr() + "]");
-                add(r.has("blob") ? save(r.at("blob").asStr(), r.at("mimeType").asStr()) : r.at("text").asStr());
+                add(r.has("blob") ? save(r.at("blob").asStr(), r.at("mimeType").asStr()) : said.emplace_back(r.at("text").asStr()));
             } else if (type == "resource_link") {
                 add("[link] " + c.at("name").asStr() + " " + c.at("uri").asStr() +
                     (c.at("description").asStr().empty() ? "" : ": " + c.at("description").asStr()));
             } else add(json::stringify(c));
         }
-        if (out.empty() && result.has("structuredContent")) out = json::stringify(result.at("structuredContent"));
+        // Beyond a megabyte nobody reads the text, let alone a second form of it.
+        if (const auto& data = result.at("structuredContent"); !data.isNull() && out.size() < (1u << 20) && addsTo(said, data)) add(json::stringify(data));
+        else if (out.empty() && result.has("structuredContent")) out = json::stringify(data);
         if (out.empty()) out = "(no output)";
         if (result.at("isError").asBool()) out += confinement(out);
-        out = hide(std::move(out));
-        if (out.size() > kWireToolCap) {  // most tools cannot be asked for less
-            if (const std::string file = keep(out, "txt"); !file.empty())
-                out = "[" + std::to_string(out.size()) + " bytes, shortened below; all of it is in " + file + "]\n" + out;
-        }
-        const size_t cap = env.cfg ? (size_t)env.cfg->outputLimitBytes : 262144;
-        if (out.size() > cap) out = clip(out, cap) + "\n[... output truncated ...]\n";
-        return {!result.at("isError").asBool(), std::move(out)};
+        return {!result.at("isError").asBool(), hide(std::move(out))};
     }
 
     ToolResult readResource(ToolEnv& env, const std::string& uri) {
@@ -960,7 +1136,7 @@ struct McpConnection {
         std::vector<std::string> extra;
         if (!child && stateless) extra = {"Mcp-Name: " + headerValue(uri)};
         Answer a = ask(env, "resources/read", {{"uri", uri}}, extra);
-        if (!a.error.empty()) return {false, hide(a.error)};
+        if (!a.error.empty()) return {false, hide(a.error) + (a.gone && child ? lastWords() : "")};
         json::Array content;
         for (const auto& part : a.result.at("contents").asArr())
             content.push_back(json::Object{{"type", "resource"}, {"resource", part}});
@@ -984,7 +1160,7 @@ struct McpConnection {
             r = {false, "mcp " + cfg.name + ": no tool \"" + name + "\"" + (meant.empty() ? "" : " (did you mean \"" + meant + "\"?)") +
                             "\n" + hide(catalog())};
         } else if (!args.has("args")) {
-            r = {true, hide(describe(*tool)) + "\nNothing was called: pass args (\"{}\" when it takes none) to call it."};
+            r = {true, "Nothing was called: pass args (\"{}\" when it takes none) to call it.\n" + hide(describe(*tool))};
         } else {
             const std::string text = trim(args.at("args").asStr());
             auto parsed = json::parse(text.empty() ? "{}" : text);
@@ -1046,7 +1222,9 @@ ToolResult McpHub::run(ToolEnv& env, const json::Value& args) {
     for (auto& server : servers_)
         if (server->cfg.name == name) {
             std::lock_guard<std::mutex> lock(server->busy);
-            return server->run(env, args);
+            ToolResult r = server->run(env, args);
+            r.output = McpConnection::fit(env, std::move(r.output));
+            return r;
         }
     const std::string meant = closestName(names(), name);
     return {false, "mcp: no server \"" + name + "\"" + (meant.empty() ? "" : " (did you mean \"" + meant + "\"?)") +

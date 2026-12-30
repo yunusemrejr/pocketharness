@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <functional>
@@ -22,6 +23,7 @@ struct LocalServer {
     int fd = -1;
     std::string url;
     std::vector<std::string> requests;
+    std::atomic<int> lingerMs{0};  // how long the connection stays open after a reply, unless the client hangs up
     std::thread worker;
     explicit LocalServer(std::vector<std::string> replies, int delayMs = 0,
                          std::function<void()> onRequest = {})
@@ -67,12 +69,16 @@ struct LocalServer {
                     if (n <= 0) break;
                     sent += n;
                 }
+                pollfd hungUp{client, POLLIN, 0};
+                if (lingerMs) poll(&hungUp, 1, lingerMs);
                 close(client);
             }
         });
     }
     void join() { if (worker.joinable()) worker.join(); }
-    ~LocalServer() { if (fd >= 0) shutdown(fd, SHUT_RDWR); join(); if (fd >= 0) close(fd); }
+    // For one that would answer more requests than came.
+    void stop() { if (fd >= 0) shutdown(fd, SHUT_RDWR); join(); }
+    ~LocalServer() { stop(); if (fd >= 0) close(fd); }
 };
 
 // `headers`: further complete lines, each ending in \r\n.

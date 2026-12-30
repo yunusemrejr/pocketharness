@@ -15,6 +15,9 @@ provider entries, and less time spent between model and tool.
 - A server runs confined like a bash command but holds its own credentials, in an
   environment and home the model's shell cannot read. Projects cannot add
   servers, secrets are masked in results, and tools marked destructive ask first.
+- A call is never repeated unless the server refused it unread, and an answer that
+  got lost is reported as such, not as a failure. Interrupted streams are taken up
+  again where the server allows it.
 - `pocket --mcp [server]` and `/mcp [server]` show what is configured. See
   [MCP servers](README.md#mcp-servers).
 
