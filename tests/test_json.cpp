@@ -52,6 +52,8 @@ TEST(json_Wire_Parsing_Repairs_Unpaired_Surrogates) {
     // Only surrogates are lenient; the grammar is the same, and parse() stays strict.
     for (const char* bad : {R"("\ud83d\u00")", R"("\uzzzz")", R"("\x")", "\"\\ud83d", "{\"a\":1,}", "\"\n\""})
         if (parseWire(bad).ok) return std::string("should fail: ") + bad;
+    CHECK_EQ(parseWire("\xef\xbb\xbf{\"a\":1}").value.at("a").asInt(), 1L);
+    CHECK(!parse("\xef\xbb\xbf{}").ok);
     CHECK(!parse(R"("\ud83d\u0041")").ok);
     CHECK(parse(stringify(parseWire(R"({"k":"\ud800"})").value)).ok);
     return "";
@@ -159,6 +161,23 @@ TEST(json_Serialize_Numbers_Outside_Long_Long_Stay_Finite) {
     CHECK_EQ(stringify(parse("42").value), std::string("42"));
     CHECK_EQ(stringify(parse("-42").value), std::string("-42"));
     CHECK_EQ(stringify(parse("0").value), std::string("0"));
+    return "";
+}
+
+TEST(json_Whole_Numbers_Keep_Every_Digit) {
+    // Ids of chats, posts and database rows go beyond what a double can hold.
+    for (const char* text : {"1234567890123456789", "-1234567890123456789", "9007199254740993", "9223372036854775807",
+                             "-9223372036854775808", "100000000000000000000", "0"})
+        CHECK_EQ(stringify(parse(text).value), std::string(text));
+    CHECK_EQ(parse("9007199254740993").value.asInt(), 9007199254740993L);
+    CHECK_EQ(parse("9007199254740993").value.asNum(), 9007199254740992.0);
+    CHECK_EQ(parse("1e300").value.asInt(7), 7L);  // not a long: the default
+    CHECK_EQ(stringify(Value(1234567890123456789L)), std::string("1234567890123456789"));
+    // Too small for full precision is still a number; too large is not.
+    CHECK(parse("1e-310").value.asNum() > 0 && parse("1e-999").ok && !parse("1e999").ok);
+    // A number is a number, however it is written.
+    CHECK_EQ(stringify(parse("[1.0,1e3,2.5,-0,-0.0,1e-7]").value), std::string("[1,1000,2.5,0,0,1e-07]"));
+    CHECK(parse("3").value.isNum() && parse("3.5").value.isNum() && parse("3.0").value.asInt() == 3);
     return "";
 }
 

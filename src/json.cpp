@@ -2,8 +2,10 @@
 #include "json.h"
 
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 
 namespace pocket {
@@ -19,11 +21,13 @@ bool Value::asBool(bool def) const {
 }
 
 double Value::asNum(double def) const {
+    if (const long* whole = std::get_if<long>(&data)) return (double)*whole;
     if (isNum()) return std::get<double>(data);
     return def;
 }
 
 long Value::asInt(long def) const {
+    if (const long* whole = std::get_if<long>(&data)) return *whole;
     if (isNum()) {
         double n = std::get<double>(data);
         if (std::isfinite(n) && n >= (double)std::numeric_limits<long>::min() &&
@@ -225,8 +229,9 @@ struct Parser {
         return false;
     }
 
-    bool parseNumber(double& out) {
+    bool parseNumber(Value& out) {
         size_t start = pos;
+        bool whole = true;
         if (peek() == '-') ++pos;
         if (peek() == '0') {
             ++pos;
@@ -237,6 +242,7 @@ struct Parser {
             return false;
         }
         if (peek() == '.') {
+            whole = false;
             ++pos;
             if (!(peek() >= '0' && peek() <= '9')) {
                 error = "bad number at offset " + std::to_string(pos);
@@ -245,6 +251,7 @@ struct Parser {
             while (peek() >= '0' && peek() <= '9') ++pos;
         }
         if (peek() == 'e' || peek() == 'E') {
+            whole = false;
             ++pos;
             if (peek() == '+' || peek() == '-') ++pos;
             if (!(peek() >= '0' && peek() <= '9')) {
@@ -253,13 +260,16 @@ struct Parser {
             }
             while (peek() >= '0' && peek() <= '9') ++pos;
         }
-        std::string tok(s.substr(start, pos - start));
-        try {
-            out = std::stod(tok);
-        } catch (...) {
+        if (long n = 0; whole && std::from_chars(s.data() + start, s.data() + pos, n).ec == std::errc()) {
+            out = Value(n);
+            return true;
+        }
+        const double d = strtod(std::string(s.substr(start, pos - start)).c_str(), nullptr);
+        if (!std::isfinite(d)) {
             error = "bad number at offset " + std::to_string(start);
             return false;
         }
+        out = Value(d);
         return true;
     }
 
@@ -355,9 +365,7 @@ struct Parser {
             if (!r) error = "bad literal at offset " + std::to_string(pos);
             else out = Value(nullptr);
         } else if (c == '-' || (c >= '0' && c <= '9')) {
-            double d = 0;
-            r = parseNumber(d);
-            if (r) out = Value(d);
+            r = parseNumber(out);
         } else if (eof()) {
             error = "unexpected end of input";
             r = false;
@@ -384,7 +392,10 @@ static Result<Value> parseWith(std::string_view text, bool replaceSurrogates) {
 }
 
 Result<Value> parse(std::string_view text) { return parseWith(text, false); }
-Result<Value> parseWire(std::string_view text) { return parseWith(text, true); }
+Result<Value> parseWire(std::string_view text) {
+    if (text.substr(0, 3) == "\xef\xbb\xbf") text.remove_prefix(3);  // a byte-order mark
+    return parseWith(text, true);
+}
 
 void mergePatch(Value& target, const Value& patch) {
     if (!patch.isObj()) { target = patch; return; }
@@ -465,13 +476,16 @@ void writeValue(std::string& out, const Value& v, int indent, int cur) {
         out += "null";
     } else if (v.isBool()) {
         out += std::get<bool>(v.data) ? "true" : "false";
+    } else if (const long* whole = std::get_if<long>(&v.data)) {
+        out += std::to_string(*whole);
     } else if (v.isNum()) {
         double d = std::get<double>(v.data);
-        // Range-check before the cast: (long long)1e300 is undefined behaviour.
-        if (std::isfinite(d) && d > -1e15 && d < 1e15 && d == (long long)d) {
-            out += std::to_string((long long)d);
+        char buf[32];
+        if (std::isfinite(d) && std::fabs(d) < 1e21 && d == std::floor(d)) {
+            // No exponent: readers that want an integer refuse 1e+15.
+            snprintf(buf, sizeof(buf), "%.0f", d == 0 ? 0.0 : d);
+            out += buf;
         } else if (std::isfinite(d)) {
-            char buf[32];
             for (int precision = 15; precision <= 17; ++precision) {  // shortest text that round-trips
                 snprintf(buf, sizeof(buf), "%.*g", precision, d);
                 if (strtod(buf, nullptr) == d) break;

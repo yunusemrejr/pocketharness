@@ -21,15 +21,16 @@ using Array = std::vector<Value>;
 using Object = std::map<std::string, Value, std::less<>>;
 
 struct Value {
+    // Whole numbers have a type of their own: a double rounds 19-digit ids.
     using Storage =
-        std::variant<std::nullptr_t, bool, double, std::string, Array, Object>;
+        std::variant<std::nullptr_t, bool, double, long, std::string, Array, Object>;
     Storage data = nullptr;
 
     Value() = default;
     Value(std::nullptr_t) : data(nullptr) {}
     Value(bool b) : data(b) {}
-    Value(int i) : data((double)i) {}
-    Value(long i) : data((double)i) {}
+    Value(int i) : data((long)i) {}
+    Value(long i) : data(i) {}
     Value(double d) : data(d) {}
     Value(const char* s) : data(std::string(s)) {}
     Value(std::string_view s) : data(std::string(s)) {}
@@ -39,7 +40,7 @@ struct Value {
 
     bool isNull() const { return std::holds_alternative<std::nullptr_t>(data); }
     bool isBool() const { return std::holds_alternative<bool>(data); }
-    bool isNum() const { return std::holds_alternative<double>(data); }
+    bool isNum() const { return std::holds_alternative<double>(data) || std::holds_alternative<long>(data); }
     bool isStr() const { return std::holds_alternative<std::string>(data); }
     bool isArr() const { return std::holds_alternative<Array>(data); }
     bool isObj() const { return std::holds_alternative<Object>(data); }
