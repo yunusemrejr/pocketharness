@@ -516,7 +516,8 @@ Keys beyond `command`/`args`/`env`/`cwd` and `url`/`headers`:
 `cwd` defaults to the server's home; `"."` is the workspace. Images a server
 returns are shown to the model, other bytes and results over 12,000 bytes are
 saved in session scratch. Structured results are added when the text leaves out
-something they say. A server that needs a browser login works through
+something they say. The model can read resources that a result refers to. A server
+that needs a browser login works through
 `"command": "npx", "args": ["-y", "mcp-remote", "https://…"]`: `pocket --mcp NAME`
 prints the link, and the login stays in the server's home. Behind a proxy that
 inspects TLS, Node servers need `"NODE_EXTRA_CA_CERTS": "/path/ca.pem"` in `env`.
