@@ -657,9 +657,11 @@ long Agent::completionBudget() const {
     return std::min({base * boost, most > 0 ? most : 1048576L, std::max(1L, contextMax() / 4)});
 }
 
+// Milliseconds a provider keeps a prefix that nobody reads.
+static int64_t cacheLifetime(const ResolvedModel& m) { return m.options.cacheTtl == "1h" ? 3600000 : 300000; }
+
 bool Agent::cacheIsWarm(const ResolvedModel& m, long minTokens) const {
-    const int64_t lifetime = m.options.cacheTtl == "1h" ? 3600000 : 300000;
-    return cache_.model == m.spec && cache_.prompt >= minTokens && nowMs() - cache_.atMs < lifetime;
+    return cache_.model == m.spec && cache_.prompt >= minTokens && nowMs() - cache_.atMs < cacheLifetime(m);
 }
 
 void Agent::noteCache(const ChatRequest& req, const ChatResponse& r, int64_t sentAt) {
@@ -702,7 +704,7 @@ std::string Agent::cheapestEffort(const ResolvedModel& m, const std::string& wan
     for (const auto& [level, tokens] : {std::pair{"low", 150}, {"medium", 400}, {"high", 900}}) {
         if (thinkingRank(level) < thinkingRank(wanted)) continue;
         auto seen = cache_.levels.find(level);
-        const bool fresh = seen != cache_.levels.end() && nowMs() - seen->second.second < 300000;
+        const bool fresh = seen != cache_.levels.end() && nowMs() - seen->second.second < cacheLifetime(m);
         const double cost = (double)(cache_.prompt - (fresh ? seen->second.first : 0)) + 3 * tokens * ratio;
         if (least < 0 || cost < least) { least = cost; best = level; }
     }
