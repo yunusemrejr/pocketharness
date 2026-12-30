@@ -458,8 +458,29 @@ TEST(kit_Csv_Seo_And_Bench_Commands) {
     auto bench = kitCall({"bench", "-n", "2", "-w", "0", "true"});
     CHECK(bench.code == 0 && bench.out.find("2 run(s) after 0 warmup") != std::string::npos);
     CHECK(kitCall({"bench", "-n", "1", "exit 2"}).code == 1);
+    // Every other run takes 100 ms: the median lies halfway, not at the slower half.
+    auto uneven = kitCall({"bench", "-n", "2", "-w", "0", "if [ -e " + dir + "/slow ]; then sleep .1; else touch " + dir + "/slow; fi"});
+    const size_t median = uneven.out.find("median ");
+    CHECK(uneven.code == 0 && median != std::string::npos);
+    const double half = atof(uneven.out.c_str() + median + 7);
+    CHECK(half > 45 && half < 95);
     CHECK(kitCall({"wait", "1", "0.3"}).code == 1);
     rmRf(dir);
+    return "";
+}
+
+TEST(kit_Csv_Reads_What_Spreadsheets_Write) {
+    KitScratch scratch;
+    const std::string file = scratch.path + "/d.csv";
+    // A byte-order mark, and names that hold other separators.
+    CHECK(atomicWriteFile(file, "\xEF\xBB\xBF\"last, first, middle\";ts\n\"Doe, Jane, X\";1700000000123\n\"Roe, Max, Y\";1700000000789\n").ok);
+    auto csv = kitCall({"csv", file});
+    CHECK(csv.code == 0 && csv.out.find("2 rows × 2 columns (sep ';')") != std::string::npos);
+    CHECK(csv.out.find("[0] last, first, middle: text") != std::string::npos);
+    CHECK(csv.out.find("min 1700000000123 · max 1700000000789 · mean 1700000000456 · std 333") != std::string::npos);
+    // Large values keep their small spread.
+    CHECK(atomicWriteFile(file, "x\n1000000000.1\n1000000000.2\n1000000000.3\n").ok);
+    CHECK(kitCall({"csv", file}).out.find("std 0.08165") != std::string::npos);
     return "";
 }
 
@@ -485,7 +506,12 @@ TEST(kit_Wait_Bounds_TCP_And_Rejects_Invalid_Targets) {
         CHECK(kitCall(args).code != 0);
     // Optional IPv6 hosts can be absent on a configured CI kernel.
     LoopbackListener ipv6(4, AF_INET6);
-    if (ipv6.port) CHECK(kitCall({"wait", "[::1]:" + std::to_string(ipv6.port), ".1"}).code == 0);
+    if (ipv6.port) {
+        CHECK(kitCall({"wait", "[::1]:" + std::to_string(ipv6.port), ".1"}).code == 0);
+        // A bare port means this machine, and a server on "localhost" may listen there only.
+        CHECK(kitCall({"wait", std::to_string(ipv6.port), ".1"}).code == 0);
+        CHECK(kitCall({"wait", "127.0.0.1:" + std::to_string(ipv6.port), ".1"}).code == 1);
+    }
     return "";
 }
 
@@ -550,6 +576,11 @@ TEST(kit_Seo_Ignores_Comments_Scripts_And_Arbitrary_Length_Targets) {
     CHECK(atomicWriteFile(file, "<html lang=en><title>About</title><h1>About</h1><link rel=canonical href=''><script type='application/ld+json'>{broken}</script>").ok);
     auto malformed = kitCall({"seo", file});
     CHECK(malformed.code == 1 && malformed.out.find("no usable href") != std::string::npos && malformed.out.find("not valid JSON-LD") != std::string::npos);
+    // The titles of inline pictures are not the page's.
+    CHECK(atomicWriteFile(file, "<html lang=en><title>Shop</title><h1>Shop</h1><svg><title>Cart</title></svg><svg/><svg><title>Menu</title></svg>").ok);
+    CHECK_EQ(kitCall({"seo", file}).code, 0);
+    CHECK(atomicWriteFile(file, "<html lang=en><title>Shop</title><h1>Shop</h1><svg><title>Cart</title></svg><title>Again</title>").ok);
+    CHECK(kitCall({"seo", file}).out.find("multiple <title>") != std::string::npos);
     return "";
 }
 

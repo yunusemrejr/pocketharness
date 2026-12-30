@@ -469,13 +469,32 @@ if [ "$POCKET_ASSET_DOWNLOAD_FAIL" = 1 ]; then exit 22; fi
     CHECK(kitAsset({"get", "https://example.invalid/test.bin", dir + "/assets", "--credit", "fixture"}) == 0);
     CHECK(readFileBounded(dir + "/protected", 100).value == "preserved source");
     CHECK(readFileBounded(dir + "/assets/test.bin", 100).value == "fixture downloaded asset");
+    // A file of that name may be the user's own.
     CHECK(atomicWriteFile(dir + "/assets/test.bin", "previous completed asset").ok);
+    CHECK(kitAsset({"get", "https://example.invalid/test.bin", dir + "/assets"}) == 1);
+    CHECK(readFileBounded(dir + "/assets/test.bin", 100).value == "previous completed asset");
     {
         EnvGuard failure("POCKET_ASSET_DOWNLOAD_FAIL", "1");
-        CHECK(kitAsset({"get", "https://example.invalid/test.bin", dir + "/assets"}) == 1);
+        CHECK(kitAsset({"get", "https://example.invalid/other.bin", dir + "/assets"}) == 1);
     }
-    CHECK(readFileBounded(dir + "/assets/test.bin", 100).value == "previous completed asset");
+    CHECK(!std::filesystem::exists(dir + "/assets/other.bin"));
     for (const auto& entry : std::filesystem::directory_iterator(dir + "/assets"))
         CHECK(entry.path().filename().string().find(".part-") == std::string::npos);
+    return "";
+}
+
+TEST(media_Font_Without_Latin_Letters_Is_An_Error_Not_An_Empty_File) {
+    const std::string dir = makeTempDir("pocket-font");
+    struct Cleanup { std::string path; ~Cleanup() { rmRf(path); } } cleanup{dir};
+    CHECK(ensureDir(dir + "/bin").ok);
+    CHECK(atomicWriteFile(dir + "/bin/curl", R"SH(#!/bin/sh
+echo '/* emoji */'
+echo '@font-face {'
+echo '  src: url(https://fonts.gstatic.com/s/x.woff2);'
+echo '}'
+)SH", 0700).ok);
+    EnvGuard path("PATH", dir + "/bin");
+    CHECK(kitAsset({"font", "Noto Color Emoji", dir + "/fonts"}) == 1);
+    CHECK(!std::filesystem::exists(dir + "/fonts"));
     return "";
 }

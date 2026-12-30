@@ -63,6 +63,21 @@ TEST(common_EnsureDir_Separates_Every_Relative_Component) {
     return "";
 }
 
+TEST(common_Atomic_Write_Leaves_Special_Files_Alone) {
+    const std::string dir = makeTempDir("pocket-write");
+    CHECK(mkfifo((dir + "/pipe").c_str(), 0600) == 0 && symlink("pipe", (dir + "/link").c_str()) == 0);
+    for (const char* name : {"/pipe", "/link"}) {
+        auto r = atomicWriteFile(dir + name, "x");
+        CHECK(!r.ok && r.error.find("not a regular file") != std::string::npos);
+    }
+    struct stat st{};
+    CHECK(stat((dir + "/link").c_str(), &st) == 0 && S_ISFIFO(st.st_mode));
+    CHECK(atomicWriteFile(dir + "/plain", "a").ok && atomicWriteFile(dir + "/plain", "b").ok);
+    CHECK_EQ(readFileBounded(dir + "/plain", 10).value, "b");
+    rmRf(dir);
+    return "";
+}
+
 TEST(common_Closest_Name_Finds_Typos_Not_Strangers) {
     const std::vector<std::string> known = {"default_model", "thinking", "providers", "port", "max_tokens"};
     CHECK_EQ(closestName(known, "default_modle"), std::string("default_model"));

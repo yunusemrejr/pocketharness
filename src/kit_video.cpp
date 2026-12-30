@@ -4,6 +4,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cerrno>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <thread>
@@ -234,7 +236,7 @@ struct Cdp {
 // Scene lint, run in the page at sampled times. Returns [[kind, message], ...]; kinds dedupe across samples.
 const char* kLintJs = R"JS((() => {
     const W = innerWidth, H = innerHeight, S = Math.min(W, H), margin = Math.round(S * .05), minPx = S * .022;
-    const out = [], boxes = [];
+    const out = [], boxes = []; let inMotion = 0;
     const alphaOf = e => { let a = 1; for (let p = e; p && p.nodeType === 1; p = p.parentElement) a *= parseFloat(getComputedStyle(p).opacity); return a; };
     const shown = e => { for (let p = e; p && p.nodeType === 1; p = p.parentElement) { const c = getComputedStyle(p); if (c.display === 'none' || c.visibility === 'hidden') return false; } return alphaOf(e) > .3; };
     const moving = e => { for (let p = e; p && p.nodeType === 1; p = p.parentElement)
@@ -245,6 +247,7 @@ const char* kLintJs = R"JS((() => {
         const c = getComputedStyle(p); if (c.backgroundImage !== 'none') return null;
         const b = rgba(c.backgroundColor); if (b && b.a > 0) { layers.push(b); if (b.a >= .99) break; } }
         let base = {r: 255, g: 255, b: 255}; for (let i = layers.length - 1; i >= 0; --i) { const l = layers[i]; base = {r: base.r * (1 - l.a) + l.r * l.a, g: base.g * (1 - l.a) + l.g * l.a, b: base.b * (1 - l.a) + l.b * l.a}; } return base; };
+    const scaled = e => { const s = e instanceof SVGElement ? e : e.closest('foreignObject'), m = s && s.getScreenCTM && s.getScreenCTM(); return m ? Math.hypot(m.a, m.b) : 1; };  // viewBox units to pixels
     const label = (e, t) => e.tagName.toLowerCase() + (typeof e.className === 'string' && e.className.trim() ? '.' + e.className.trim().split(/\s+/)[0] : '') + ' "' + t.slice(0, 26) + '"';
     for (const e of document.body.querySelectorAll('*')) {
         let text = '', r = null;
@@ -255,21 +258,22 @@ const char* kLintJs = R"JS((() => {
                 r = r ? {left: Math.min(r.left, q.left), top: Math.min(r.top, q.top), right: Math.max(r.right, q.right), bottom: Math.max(r.bottom, q.bottom)} : {left: q.left, top: q.top, right: q.right, bottom: q.bottom};
         }
         text = text.trim();
-        if (!text || !r || !shown(e) || moving(e)) continue;
-        const cs = getComputedStyle(e), fs = parseFloat(cs.fontSize), name = label(e, text);
+        if (!text || !r || !shown(e)) continue;
+        if (moving(e)) { ++inMotion; continue; }
+        const cs = getComputedStyle(e), fs = parseFloat(cs.fontSize) * scaled(e), name = label(e, text);
         boxes.push({e, r, name, a: alphaOf(e)});
         if (r.left < -2 || r.top < -2 || r.right > W + 2 || r.bottom > H + 2) out.push(['edge:' + name, name + ' is cut off by the frame edge']);
         else if (!e.closest('[data-bleed]') && (r.left < margin || r.top < margin || r.right > W - margin || r.bottom > H - margin))
             out.push(['margin:' + name, name + ' sits inside the ' + margin + 'px safe margin']);
         for (let p = e.parentElement; p && p !== document.body; p = p.parentElement) {
-            const c = getComputedStyle(p), fs = parseFloat(getComputedStyle(e).fontSize);
+            const c = getComputedStyle(p);
             if (/hidden|clip/.test(c.overflow + c.overflowX + c.overflowY)) { const q = p.getBoundingClientRect();
                 const slack = Math.max(2, fs * .18);  // Range boxes are the font's content area, taller than the ink
                 if (r.right > q.right + 2 || r.left < q.left - 2 || r.bottom > q.bottom + slack || r.top < q.top - slack) { out.push(['clip:' + name, name + ' is clipped by an overflow:hidden container']); break; } }
         }
         if (fs < minPx) out.push(['small:' + name, name + ' is ' + Math.round(fs) + 'px, under the ' + Math.round(minPx) + 'px legibility floor']);
         const over = document.elementsFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2).some(n => /^(IMG|CANVAS|VIDEO)$/i.test(n.tagName));
-        const bg = over ? null : backdrop(e), fg = rgba(cs.color);  // over a photo or 3D view the backdrop is unknown
+        const bg = over ? null : backdrop(e), fg = rgba(e instanceof SVGElement ? cs.fill : cs.color);  // over a photo or 3D view the backdrop is unknown
         if (bg && fg) { const a = Math.min(1, fg.a * alphaOf(e)), mix = {r: bg.r * (1 - a) + fg.r * a, g: bg.g * (1 - a) + fg.g * a, b: bg.b * (1 - a) + fg.b * a};
             const l1 = lum(mix), l2 = lum(bg), ratio = (Math.max(l1, l2) + .05) / (Math.min(l1, l2) + .05);
             if (ratio < (fs >= S * .033 ? 3 : 4.5)) out.push(['contrast:' + name, name + ' has contrast ' + ratio.toFixed(1) + ':1 against its background']); }
@@ -282,7 +286,7 @@ const char* kLintJs = R"JS((() => {
     }
     let media = 0;
     for (const m of document.body.querySelectorAll('svg, img, canvas, video')) { const q = m.getBoundingClientRect(); if (q.width * q.height > 400 && shown(m)) ++media; }
-    if (!boxes.length && !media) out.push(['blank', 'nothing is visible: every beat is hidden or its animation has not started']);
+    if (!boxes.length && !media && !inMotion) out.push(['blank', 'nothing is visible: every beat is hidden or its animation has not started']);
     for (const img of document.images) if (!img.complete || !img.naturalWidth) out.push(['img:' + img.src, 'image failed to load: ' + img.src.slice(-60)]);
     if (document.fonts) for (const f of document.fonts) if (f.status === 'error') out.push(['fontfile:' + f.family, 'font file for ' + f.family + ' failed to load']);
     return JSON.stringify(out);
@@ -441,6 +445,12 @@ std::string render(const std::vector<std::string>& args, bool still) {
     browserOpts.timeoutMs = (long)(timeout * 1000);
     browserOpts.outLimit = 8192;
     browserOpts.terminateGraceMs = 100;
+    // Chromium leaves a socket behind in its temporary folder when it is stopped.
+    // In the profile it goes away with it, as long as its path fits an address.
+    if (profile.path.size() + sizeof "/org.chromium.Chromium.XXXXXX/SingletonSocket" <= sizeof(sockaddr_un::sun_path)) {
+        for (char** e = environ; *e; ++e) if (strncmp(*e, "TMPDIR=", 7)) browserOpts.env.push_back(*e);
+        browserOpts.env.push_back("TMPDIR=" + profile.path);
+    }
     int commandFd = commands.read.fd, responseFd = responses.write.fd;
     browserOpts.childSetup = [=] { if (dup2(commandFd, 3) < 0 || dup2(responseFd, 4) < 0) _exit(125); };
     browser.start(std::move(browserOpts));
@@ -737,7 +747,7 @@ int kitVcheck(const std::vector<std::string>& args) {
     }
     SpawnOpts probe;
     probe.exe = ffprobe;
-    probe.argv = {ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", args[0]};
+    probe.argv = {ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "file:" + args[0]};
     probe.timeoutMs = 30000;
     SpawnResult pr = spawn(probe);
     auto info = json::parse(pr.out);
@@ -779,8 +789,9 @@ int kitVcheck(const std::vector<std::string>& args) {
     if (video || audio) {
         SpawnOpts scan;
         scan.exe = ffmpeg;
-        scan.argv = {ffmpeg, "-hide_banner", "-nostats", "-nostdin", "-i", args[0]};
-        if (video) scan.argv.insert(scan.argv.end(), {"-vf", "blackdetect=d=0.4:pix_th=0.05,freezedetect=n=0.001:d=2"});
+        scan.argv = {ffmpeg, "-hide_banner", "-nostats", "-nostdin", "-i", "file:" + args[0]};
+        // pic_th: a line of white text on black is a title card, not a black frame.
+        if (video) scan.argv.insert(scan.argv.end(), {"-vf", "blackdetect=d=0.4:pix_th=0.05:pic_th=0.999,freezedetect=n=0.001:d=2"});
         if (audio) scan.argv.insert(scan.argv.end(), {"-af", "volumedetect,silencedetect=n=-50dB:d=2,ebur128=peak=true"});
         scan.argv.insert(scan.argv.end(), {"-f", "null", "-"});
         scan.timeoutMs = 600000;

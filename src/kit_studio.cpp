@@ -1,5 +1,7 @@
 #include "kit_studio.h"
 
+#include "kit_audio.h"
+
 #include <unistd.h>
 
 #include <algorithm>
@@ -29,68 +31,31 @@ bool number(const std::string& s, double& v) {
 }
 double dbToGain(double db) { return std::pow(10.0, db / 20); }
 double gainToDb(double g) { return g > 1e-9 ? 20 * std::log10(g) : -180; }
-uint32_t le(std::string_view s, size_t p, unsigned bytes) {
-    uint32_t n = 0;
-    for (unsigned i = 0; i < bytes && p + i < s.size(); ++i) n |= uint32_t((unsigned char)s[p + i]) << (8 * i);
-    return n;
-}
 
 // ---- decoding --------------------------------------------------------------
 Result<Stereo> decodeWav(std::string_view d) {
     using Res = Result<Stereo>;
-    if (d.size() < 12 || d.substr(0, 4) != "RIFF" || d.substr(8, 4) != "WAVE") return Res::Err("not a RIFF/WAVE file");
-    const size_t riffSize = le(d, 4, 4);
-    if (riffSize < 4 || riffSize > d.size() - 8) return Res::Err("truncated RIFF/WAVE");
-    const size_t end = riffSize + 8;
-    unsigned format = 0, channels = 0, rate = 0, bits = 0, align = 0, byteRate = 0;
-    size_t data = 0, length = 0;
-    bool haveFmt = false, haveData = false;
-    for (size_t p = 12; p < end;) {
-        if (end - p < 8) return Res::Err("truncated WAV chunk header");
-        size_t size = le(d, p + 4, 4), start = p + 8;
-        if (size > end - start || (size & 1) > end - start - size) return Res::Err("truncated WAV chunk or padding");
-        std::string_view tag = d.substr(p, 4);
-        if (tag == "fmt ") {
-            if (haveFmt || size < 16) return Res::Err("invalid or duplicate WAV format chunk");
-            haveFmt = true;
-            format = le(d, start, 2); channels = le(d, start + 2, 2); rate = le(d, start + 4, 4); bits = le(d, start + 14, 2);
-            byteRate = le(d, start + 8, 4); align = le(d, start + 12, 2);
-            if (format == 0xfffe) {
-                static constexpr char guidTail[] = "\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71";
-                if (size < 40 || le(d, start + 16, 2) < 22 || size_t(le(d, start + 16, 2)) > size - 18 ||
-                    le(d, start + 18, 2) != bits || d.substr(start + 26, 14) != std::string_view(guidTail, 14))
-                    return Res::Err("invalid extensible WAV format");
-                format = le(d, start + 24, 2);
-            }
-        } else if (tag == "data") {
-            if (haveData) return Res::Err("multiple WAV data chunks are unsupported");
-            haveData = true; data = start; length = size;
-        }
-        p = start + size + (size & 1);
-    }
-    if (!haveFmt || !haveData || channels < 1 || channels > 32 || rate < 8000 || rate > 192000)
-        return Res::Err("invalid WAV (need 1..32 channels, 8000..192000 Hz)");
-    if (!((format == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) || (format == 3 && bits == 32)))
-        return Res::Err("unsupported WAV (need PCM 8/16/24/32 or float32)");
-    const size_t bytes = bits / 8;
-    if (align != bytes * channels || byteRate != rate * align || length % align)
-        return Res::Err("invalid WAV frame alignment or byte rate");
-    const size_t frames = length / align;
+    const auto layout = wavLayout(d);
+    if (!layout.ok) return Res::Err(layout.error);
+    const WavLayout w = layout.value;
+    const size_t frames = w.frames, bytes = w.bits / 8;
+    const unsigned rate = w.rate;
     if (!frames || frames > maxSeconds * size_t(rate)) return Res::Err("audio length must be greater than zero and at most 1200 seconds");
     // A surround mix needs its channel layout to downmix correctly; do not silently discard centre/dialogue channels.
-    if (channels > 2) return Res::Err("unsupported WAV (multichannel audio requires FFmpeg for a stereo downmix)");
+    if (w.channels > 2) return Res::Err("unsupported WAV (multichannel audio requires FFmpeg for a stereo downmix)");
     std::vector<float> a(frames), b(frames);
     for (size_t i = 0; i < frames; ++i)
-        for (unsigned c = 0; c < std::min(2u, channels); ++c) {
-            uint32_t raw = le(d, data + (i * channels + c) * bytes, bytes);
+        for (unsigned c = 0; c < w.channels; ++c) {
+            uint32_t raw = 0;
+            for (size_t k = 0; k < bytes; ++k) raw |= uint32_t((unsigned char)d[w.data + i * w.align + c * bytes + k]) << (8 * k);
             double v;
-            if (format == 3) { float f; memcpy(&f, &raw, 4); v = f; }
-            else if (bits == 8) v = (double(raw) - 128) / 128;
-            else v = double(int32_t(raw << (32 - bits))) / 2147483648.0;
+            if (w.format == 3) { float f; memcpy(&f, &raw, 4); v = f; }
+            else if (w.bits == 8) v = (double(raw) - 128) / 128;
+            else v = double(int32_t(raw << (32 - w.bits))) / 2147483648.0;
             if (!std::isfinite(v)) return Res::Err("WAV contains a non-finite sample");
             (c ? b : a)[i] = float(v);
         }
-    if (channels == 1) b = a;
+    if (w.channels == 1) b = a;
     Stereo out;
     if (rate == (unsigned)R) { out.l = std::move(a); out.r = std::move(b); return Res::Ok(std::move(out)); }
     const double step = double(rate) / R;
@@ -167,7 +132,7 @@ Result<Stereo> loadAudio(const std::string& path) {
     close(fd);
     SpawnOpts o;
     o.exe = ffmpeg;
-    o.argv = {ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", path, "-vn", "-t", std::to_string(maxSeconds + 1), "-ac", "2", "-ar",
+    o.argv = {ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", "file:" + path, "-vn", "-t", std::to_string(maxSeconds + 1), "-ac", "2", "-ar",
               std::to_string(R), "-c:a", "pcm_s16le", "-f", "wav", tmp};
     o.timeoutMs = 300000;
     SpawnResult sr = spawn(o);

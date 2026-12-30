@@ -77,6 +77,26 @@ provider entries, and less time spent between model and tool.
 - Fix a rare crash while exiting: the disk watchdog could read a list that was
   just being freed.
 
+**Kit**
+
+- `kit sym` finds what a project defines: 96% of the definitions Universal Ctags
+  lists in eleven open-source projects, before 81%. Of what it prints, 96% are
+  definitions, before 62%: calls, `else if` and prose no longer count.
+- `kit web` and `kit dom` keep the text after inline scripts, on pages without
+  `</head>` and around letters like "à", keep the indentation of code, and report
+  an HTTP error page as one.
+- `kit lint` names what it could not check and fails when it checked nothing. It
+  no longer objects to checksums, licence headers, placeholder tokens and
+  translation keys, and two rules that never fired now do.
+- `kit csv` reads files written by Excel and shows large values exactly,
+  `kit bench` gives the true median of an even number of runs, and
+  `kit wait PORT` also finds servers that listen on `::1` only.
+- Downloads do not overwrite your files, and no command replaces a pipe or device
+  with a plain file. WAVs written to a pipe can be read, and files may be called
+  `-clip.mp4`. The scene check reads SVG text as drawn and sees moving text,
+  `kit vcheck` accepts a title card on black, and rendering leaves no Chrome
+  folders behind.
+
 **Earlier in this cycle**
 
 - Preserve exact distilled/deduplicated model-visible tool results on resume,

@@ -193,6 +193,8 @@ VoidResult writeNewFile(const std::string& path, std::string_view data, mode_t m
 }
 
 VoidResult atomicWriteFile(const std::string& path, const std::string& data, mode_t mode, bool durable) {
+    struct stat old{};  // the rename would put a plain file in place of a pipe, a device or a link to one
+    if (stat(path.c_str(), &old) == 0 && !S_ISREG(old.st_mode)) return VoidResult::Err("not a regular file: " + path);
     std::string tmp = path + ".tmp." + randHex(4);
     auto r = createAndFill(tmp, data, mode, durable);
     if (!r.ok) return VoidResult::Err(r.error + " for " + path);

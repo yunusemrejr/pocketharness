@@ -240,51 +240,69 @@ Result<std::string> synthSound(const SoundSpec& s) {
     return R::Ok(std::move(out));
 }
 
+// A WAV written to a pipe (ffmpeg -f wav -, espeak-ng --stdout) keeps placeholder
+// sizes, since its writer could not go back: its samples run to the end.
+Result<WavLayout> wavLayout(std::string_view d) {
+    using Res = Result<WavLayout>;
+    constexpr size_t kPlaceholder = 0x7ffff000;
+    if (d.size() < 12 || d.substr(0, 4) != "RIFF" || d.substr(8, 4) != "WAVE")
+        return Res::Err("not a RIFF/WAVE file (convert other formats with ffmpeg)");
+    const size_t riffSize = le(d, 4, 4);
+    const bool piped = riffSize >= kPlaceholder && riffSize > d.size() - 8;
+    if (!piped && (riffSize < 4 || riffSize > d.size() - 8)) return Res::Err("truncated RIFF/WAVE");
+    const size_t end = piped ? d.size() : riffSize + 8;
+    WavLayout w;
+    size_t length = 0, byteRate = 0;
+    bool haveFmt = false, haveData = false;
+    for (size_t p = 12; p < end;) {
+        if (end - p < 8) return Res::Err("truncated WAV chunk header");
+        size_t size = le(d, p + 4, 4);
+        const size_t start = p + 8;
+        const auto tag = d.substr(p, 4);
+        if (piped && tag == "data" && size >= kPlaceholder) size = (end - start) & ~size_t(1);
+        else if (piped && tag == "data") return Res::Err("truncated RIFF/WAVE");
+        if (size > end - start || (size & 1) > end - start - size) return Res::Err("truncated WAV chunk or padding");
+        if (tag == "fmt ") {
+            if (haveFmt || size < 16) return Res::Err("invalid or duplicate WAV format chunk");
+            haveFmt = true;
+            w.format = le(d, start, 2); w.channels = le(d, start + 2, 2); w.rate = le(d, start + 4, 4);
+            byteRate = le(d, start + 8, 4); w.align = le(d, start + 12, 2); w.bits = le(d, start + 14, 2);
+            if (w.format == 0xfffe) {
+                static constexpr char guidTail[] = "\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71";
+                if (size < 40 || le(d, start + 16, 2) < 22 || size_t(le(d, start + 16, 2)) > size - 18 ||
+                    le(d, start + 18, 2) != w.bits || d.substr(start + 26, 14) != std::string_view(guidTail, 14))
+                    return Res::Err("invalid extensible WAV format");
+                w.format = le(d, start + 24, 2);
+            }
+        } else if (tag == "data") {
+            if (haveData) return Res::Err("multiple WAV data chunks are unsupported");
+            haveData = true; w.data = start; length = size;
+            if (piped) break;
+        }
+        p = start + size + (size & 1);
+    }
+    if (!haveFmt || !haveData || w.channels < 1 || w.channels > 32 || w.rate < 8000 || w.rate > 192000)
+        return Res::Err("invalid WAV (need 1..32 channels, 8000..192000 Hz)");
+    if (!((w.format == 1 && (w.bits == 8 || w.bits == 16 || w.bits == 24 || w.bits == 32)) || (w.format == 3 && w.bits == 32)))
+        return Res::Err("unsupported WAV (need PCM 8/16/24/32 or float32)");
+    if (w.align != w.bits / 8 * w.channels || byteRate != size_t(w.rate) * w.align || (!piped && length % w.align))
+        return Res::Err("invalid WAV frame alignment or byte rate");
+    w.frames = length / w.align;
+    return Res::Ok(std::move(w));
+}
+
 Result<AudioStats> analyzeWav(std::string_view d) {
     using R = Result<AudioStats>;
     if (d.size() > maxWavBytes) return R::Err("WAV exceeds 64 MiB analysis limit");
-    if (d.size() < 12 || d.substr(0, 4) != "RIFF" || d.substr(8, 4) != "WAVE")
-        return R::Err("need RIFF/WAVE (convert other formats with ffmpeg)");
-    const uint32_t riffSize = le(d, 4, 4);
-    if (riffSize < 4 || riffSize > d.size() - 8) return R::Err("truncated RIFF/WAVE");
-    const size_t end = size_t(riffSize) + 8;
-    size_t data = 0, length = 0;
-    unsigned format = 0, align = 0, byteRate = 0;
-    bool haveFmt = false, haveData = false;
+    const auto layout = wavLayout(d);
+    if (!layout.ok) return R::Err(layout.error);
+    const WavLayout w = layout.value;
     AudioStats a;
-    for (size_t p = 12; p < end;) {
-        if (end - p < 8) return R::Err("truncated WAV chunk header");
-        const size_t size = le(d, p + 4, 4), start = p + 8;
-        if (size > end - start || (size & 1u) > end - start - size) return R::Err("truncated WAV chunk or padding");
-        const auto tag = d.substr(p, 4);
-        if (tag == "fmt ") {
-            if (haveFmt || size < 16) return R::Err("invalid or duplicate WAV format chunk");
-            haveFmt = true;
-            format = le(d, start, 2); a.channels = le(d, start + 2, 2); a.rate = le(d, start + 4, 4);
-            byteRate = le(d, start + 8, 4); align = le(d, start + 12, 2); a.bits = le(d, start + 14, 2);
-            if (format == 0xfffe) {
-                static constexpr char guidTail[] = "\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71";
-                if (size < 40 || le(d, start + 16, 2) < 22 || size_t(le(d, start + 16, 2)) > size - 18 ||
-                    le(d, start + 18, 2) != unsigned(a.bits) || d.substr(start + 26, 14) != std::string_view(guidTail, 14))
-                    return R::Err("unsupported extensible WAV format");
-                format = le(d, start + 24, 2);
-            }
-        } else if (tag == "data") {
-            if (haveData) return R::Err("multiple WAV data chunks are unsupported");
-            haveData = true; data = start; length = size;
-        }
-        p = start + size + (size & 1u);
-    }
-    if (!haveFmt || !haveData || a.channels < 1 || a.channels > 32 || a.rate < 8000 || a.rate > 192000 ||
-        !((format == 1 && (a.bits == 8 || a.bits == 16 || a.bits == 24 || a.bits == 32)) || (format == 3 && a.bits == 32)))
-        return R::Err("need PCM8/16/24/32 or float32 WAV, 1..32 channels, 8000..192000 Hz");
-    const size_t bytes = a.bits / 8;
-    if (align != bytes * a.channels || byteRate != uint32_t(a.rate) * align || length % align)
-        return R::Err("invalid WAV frame alignment or byte rate");
-    a.frames = length / align;
+    a.channels = int(w.channels); a.rate = int(w.rate); a.bits = int(w.bits); a.frames = w.frames;
+    const size_t bytes = w.bits / 8;
     auto readSample = [&](size_t frame, int channel) {
-        const uint32_t raw = le(d, data + frame * align + channel * bytes, bytes);
-        if (format == 3) return double(std::bit_cast<float>(raw));
+        const uint32_t raw = le(d, w.data + frame * w.align + channel * bytes, bytes);
+        if (w.format == 3) return double(std::bit_cast<float>(raw));
         if (a.bits == 8) return (double(raw) - 128) / 128;
         const int64_t signedValue = raw & (uint32_t(1) << (a.bits - 1)) ? int64_t(raw) - (int64_t(1) << a.bits) : raw;
         return double(signedValue) / double(int64_t(1) << (a.bits - 1));
@@ -301,7 +319,7 @@ Result<AudioStats> analyzeWav(std::string_view d) {
             const double v = readSample(i, c), abs = std::fabs(v);
             if (!std::isfinite(v) || abs > 1e6) return R::Err("WAV contains non-finite or excessive float samples");
             a.peak = std::max(a.peak, abs);
-            if (format == 3 ? abs >= 1 : v <= -1 || v >= 1 - std::ldexp(1.0, 1 - a.bits)) ++a.clippedSamples;
+            if (w.format == 3 ? abs >= 1 : v <= -1 || v >= 1 - std::ldexp(1.0, 1 - a.bits)) ++a.clippedSamples;
             frameEnergy += v * v;
             channelEnergy[c] += v * v;
         }

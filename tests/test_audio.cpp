@@ -162,6 +162,18 @@ TEST(audio_Rejects_Truncated_Chunks_And_Dangerous_Formats) {
     return "";
 }
 
+TEST(audio_Reads_What_Was_Written_To_A_Pipe) {
+    // Such a writer cannot go back to fill in the sizes: ffmpeg leaves ~0, others 0x7ffff000 and up.
+    for (const auto& [riff, data] : std::vector<std::pair<uint32_t, uint32_t>>{{0xffffffff, 0xffffffff}, {0x7ffff024, 0x7ffff000}}) {
+        std::string wav = fixture(1, 16, 1, {0x4000, 0xc000, 0x4000});
+        setLe(wav, 4, riff, 4); setLe(wav, wav.size() - 10, data, 4);
+        const auto whole = analyzeWav(wav), cut = analyzeWav(wav.substr(0, wav.size() - 1));
+        CHECK(whole.ok && whole.value.frames == 3 && whole.value.peak == .5);
+        CHECK(cut.ok && cut.value.frames == 2);
+    }
+    return "";
+}
+
 TEST(audio_Extensible_PCM_Has_Checked_GUID_And_Valid_Bits) {
     std::string wav = fixture(1, 24, 1, {0x400000, 0xc00000});
     std::string extra(24, '\0');

@@ -25,6 +25,12 @@ Result<SoundSpec> soundPreset(const std::string& name);
 Result<std::string> synthSound(const SoundSpec& spec);
 Result<std::string> synthNotes(const std::string& notes, const std::string& wave = "sine",
                                double bpm = 0, double gain = 0.3, int rate = 44100);
+// Where a WAV keeps its samples: PCM8/16/24/32 (format 1) or float32 (format 3).
+struct WavLayout {
+    unsigned format = 0, channels = 0, rate = 0, bits = 0, align = 0;
+    size_t data = 0, frames = 0;
+};
+Result<WavLayout> wavLayout(std::string_view bytes);
 // <=64 MiB RIFF/WAVE; PCM8/16/24/32 or float32, <=32 channels, 8..192 kHz.
 // Peak/RMS/silence use channel energy, never a phase-cancelling mono average.
 Result<AudioStats> analyzeWav(std::string_view bytes);

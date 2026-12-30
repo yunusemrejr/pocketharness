@@ -88,11 +88,15 @@ bool seconds(const std::string& value, double* out, double max = 600) {
     return !errno && end == value.c_str() + value.size() && std::isfinite(*out) && *out > 0 && *out <= max;
 }
 
-struct Endpoint { std::string host, port; };
+struct Endpoint {
+    std::string host, port;
+    bool here = false;  // only a port was given
+};
 
 bool endpoint(const std::string& target, Endpoint* out) {
     out->host = "127.0.0.1";
     out->port = target;
+    out->here = target.find(':') == std::string::npos;
     if (!target.empty() && target[0] == '[') {
         size_t end = target.find(']');
         if (end == std::string::npos || end + 1 >= target.size() || target[end + 1] != ':') return false;
@@ -156,8 +160,12 @@ bool numericAddress(const std::string& host, const std::string& port, SocketAddr
 }
 
 std::vector<SocketAddress> resolve(const Endpoint& target, int64_t deadline, std::string* error) {
-    SocketAddress direct;
-    if (numericAddress(target.host, target.port, &direct)) return {direct};
+    SocketAddress direct, six;
+    if (numericAddress(target.host, target.port, &direct)) {
+        // Development servers bound to "localhost" often listen on ::1 only.
+        if (target.here && numericAddress("::1", target.port, &six)) return {direct, six};
+        return {direct};
+    }
     // getaddrinfo can wait on NSS plugins/DNS well past the caller's deadline.
     // Run the Linux resolver utility in a cancellable process; numeric targets
     // never need a subprocess and hostnames still honor the real NSS settings.
@@ -239,11 +247,13 @@ struct HtmlTag {
     std::string name;
     std::map<std::string, std::string> attrs;
     std::string content;  // raw-text elements only (script/style/title/textarea)
+    bool drawing = false;  // inside an <svg>, whose <title> names the picture, not the page
 };
 
 std::vector<HtmlTag> htmlTags(const std::string& html) {
     const std::string lower = toLower(html);
     std::vector<HtmlTag> out;
+    bool drawing = false;
     for (size_t p = 0; (p = html.find('<', p)) != std::string::npos;) {
         if (html.compare(p, 4, "<!--") == 0) {
             size_t end = html.find("-->", p + 4);
@@ -263,6 +273,7 @@ std::vector<HtmlTag> htmlTags(const std::string& html) {
         const size_t end = cursor++;
         size_t start = p + 1;
         p = cursor;
+        if (lower.compare(start, 4, "/svg") == 0) drawing = false;
         if (start == end || !std::isalpha((unsigned char)html[start])) continue;
         HtmlTag tag;
         while (start < end && (std::isalnum((unsigned char)html[start]) || html[start] == '-'))
@@ -279,16 +290,20 @@ std::vector<HtmlTag> htmlTags(const std::string& html) {
             tag.content = html.substr(p, close == std::string::npos ? std::string::npos : close - p);
             p = close == std::string::npos ? html.size() : close;
         }
+        drawing |= tag.name == "svg" && html[end - 1] != '/';
+        tag.drawing = drawing;
         out.push_back(std::move(tag));
         if (out.size() >= 5000) break;
     }
     return out;
 }
 
-double percentile(std::vector<double> v, double q) {
+double percentile(std::vector<double> v, double q) {  // between two values when it falls between them
     if (v.empty()) return 0;
     std::sort(v.begin(), v.end());
-    return v[std::min(v.size() - 1, (size_t)std::ceil(q * (v.size() - 1)))];
+    const double at = q * (double)(v.size() - 1);
+    const size_t low = (size_t)at, high = std::min(v.size() - 1, low + 1);
+    return v[low] + (at - (double)low) * (v[high] - v[low]);
 }
 
 }  // namespace
@@ -533,7 +548,7 @@ int kitSeo(const std::vector<std::string>& a) {
     std::string outline;
     for (const auto& tag : tags) {
         if (tag.name == "html" && lang.empty()) lang = value(tag, "lang");
-        if (tag.name == "title") { ++titles; if (title.empty()) title = trim(htmlToText(tag.content)); }
+        if (tag.name == "title" && !tag.drawing) { ++titles; if (title.empty()) title = trim(htmlToText(tag.content)); }
         if (tag.name == "meta") {
             const std::string name = toLower(value(tag, "name"));
             std::string content = toLower(value(tag, "content"));
@@ -625,15 +640,18 @@ int kitCsv(const std::vector<std::string>& a) {
     if (a.empty()) return fail("usage: kit csv FILE [--sep C]   (dataset profile: types, missing, stats, balance)");
     auto f = readFileBounded(a[0], 256u << 20);
     if (!f.ok) return fail(f.error);
+    if (startsWith(f.value, "\xEF\xBB\xBF")) f.value.erase(0, 3);  // the mark Excel writes in front
     const std::string& s = f.value;
     char sep = 0;
     if (a.size() > 2 && a[1] == "--sep") sep = a[2] == "\\t" || a[2] == "tab" ? '\t' : a[2][0];
-    if (!sep) {  // most frequent candidate on the first line
-        std::string first = s.substr(0, s.find('\n'));
-        size_t best = 0;
-        for (char c : {',', '\t', ';', '|'})
-            if (size_t n = std::count(first.begin(), first.end(), c); n > best) best = n, sep = c;
-        if (!sep) sep = ',';
+    if (!sep) {  // most frequent candidate in the header, quoted names aside
+        std::map<char, size_t> seen;
+        bool inName = false;
+        for (size_t i = 0; i < s.size() && (inName || s[i] != '\n'); ++i)
+            if (s[i] == '"') inName = !inName;
+            else if (!inName) ++seen[s[i]];
+        sep = ',';
+        for (char c : {'\t', ';', '|'}) if (seen[c] > seen[sep]) sep = c;
     }
     // RFC 4180: quoted fields may hold separators, doubled quotes and newlines.
     std::vector<std::vector<std::string>> rows(1, std::vector<std::string>(1));
@@ -656,7 +674,7 @@ int kitCsv(const std::vector<std::string>& a) {
     printf("%zu rows × %zu columns (sep '%s')\n", rows.size() - 1, head.size(), sep == '\t' ? "\\t" : std::string(1, sep).c_str());
     for (size_t c = 0; c < head.size(); ++c) {
         size_t missing = 0, nums = 0, ints = 0;
-        double sum = 0, sq = 0, lo = INFINITY, hi = -INFINITY;
+        double mean = 0, squares = 0, lo = INFINITY, hi = -INFINITY;
         std::map<std::string, size_t> counts;
         bool capped = false;
         for (size_t r = 1; r < rows.size(); ++r) {
@@ -669,7 +687,8 @@ int kitCsv(const std::vector<std::string>& a) {
             if (end && *end == 0 && std::isfinite(d)) {
                 ++nums;
                 ints += d == std::floor(d) && v.find_first_of(".eE") == std::string::npos;
-                sum += d, sq += d * d, lo = std::min(lo, d), hi = std::max(hi, d);
+                const double off = d - mean;  // Welford: large values keep their small spread
+                mean += off / (double)nums, squares += off * (d - mean), lo = std::min(lo, d), hi = std::max(hi, d);
             }
             if (counts.size() < 10000 || counts.count(v)) ++counts[v];
             else capped = true;
@@ -680,8 +699,8 @@ int kitCsv(const std::vector<std::string>& a) {
         printf("\n[%zu] %s: %s · missing %zu (%.1f%%) · unique %s%zu\n", c, head[c].c_str(), type.c_str(), missing,
                100.0 * missing / (rows.size() - 1), capped ? ">" : "", counts.size());
         if (nums && (type == "int" || type == "float" || type == "mostly-numeric")) {
-            double mean = sum / nums, sd = std::sqrt(std::max(0.0, sq / nums - mean * mean));
-            printf("    min %g · max %g · mean %.4g · std %.4g\n", lo, hi, mean, sd);
+            const int digits = std::min(15, 6 + (int)std::log10(std::max(1.0, std::fabs(mean))));  // six after the point, if it has them
+            printf("    min %.15g · max %.15g · mean %.*g · std %.4g\n", lo, hi, digits, mean, std::sqrt(squares / (double)nums));
             if (nums != present) printf("    %zu non-numeric value(s) mixed in\n", present - nums);
         }
         if (counts.size() <= 20 && counts.size() < present) {  // categorical: class balance

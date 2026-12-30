@@ -407,7 +407,10 @@ int say(const std::vector<std::string>& a) {
 void attribute(const std::string& dir, const std::string& line) {
     std::string path = dir + "/ATTRIBUTION.txt";
     auto old = readFileBounded(path, 1 << 20);
+    std::error_code ec;
+    if (!old.ok && fs::exists(path, ec)) { fprintf(stderr, "pocket kit: %s; credit to add: %s\n", old.error.c_str(), line.c_str()); return; }
     std::string text = old.ok ? old.value : "";
+    if (!text.empty() && text.back() != '\n') text += '\n';
     if (text.find(line) == std::string::npos) atomicWriteFile(path, text + line + "\n");
 }
 
@@ -554,6 +557,7 @@ int assetGet(const std::vector<std::string>& a) {
     std::string name = slug(fs::path(a[0].substr(0, a[0].find_first_of("?#"))).filename().string());
     std::string ext = mediaExt(a[0]);
     if (ext.empty()) name += ".bin";
+    if (fs::exists(dir + "/" + name, ec)) return fail(dir + "/" + name + " already exists; move it away or choose another folder");
     std::string e = download(a[0], dir + "/" + name);
     if (!e.empty()) return fail(e);
     attribute(dir, name + ": " + (credit.empty() ? a[0] + " (check the licence on the source page before publishing)" : credit + " <" + a[0] + ">"));
@@ -576,8 +580,6 @@ int assetFont(const std::vector<std::string>& a) {
     std::string text = css(":wght@" + weights);
     if (text.empty()) text = css("");
     if (text.empty()) return fail("Google Fonts has no family \"" + family + "\" (or the weights do not exist)");
-    std::error_code ec;
-    fs::create_directories(a[1], ec);
     std::string outCss, subset;
     std::set<std::string> done;
     int files = 0;
@@ -596,6 +598,7 @@ int assetFont(const std::vector<std::string>& a) {
             outCss += "  src: url(" + name + ") format('woff2');\n";
         } else outCss += line + "\n";
     }
+    if (!files) return fail("Google Fonts serves no latin letters for \"" + family + "\"; nothing was saved");
     // Drop blocks of subsets we did not download.
     std::string kept;
     for (size_t p = 0; p < outCss.size();) {
@@ -734,8 +737,9 @@ int kitVsheet(const std::vector<std::string>& a) {
     if (!endsWith(toLower(a[1]), ".png")) return fail("output must end in .png");
     const std::string ffprobe = whichExe("ffprobe"), ffmpeg = whichExe("ffmpeg");
     if (ffprobe.empty() || ffmpeg.empty()) return fail("FFmpeg is needed");
+    const std::string source = "file:" + a[0];  // names like "-clip.mp4" or "take-10:30.mp4" are neither options nor protocols
     SpawnResult d = run({ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames,r_frame_rate:format=duration",
-                         "-of", "json", a[0]}, 30000, 1 << 16);
+                         "-of", "json", source}, 30000, 1 << 16);
     auto info = json::parse(d.out);
     double dur = info.ok ? atof(info.value.at("format").at("duration").asStr().c_str()) : 0;
     if (!d.ok || d.exitCode != 0 || !info.ok || dur <= 0) return fail("cannot read the video duration: " + trim(d.err.substr(0, 200)));
@@ -762,7 +766,7 @@ int kitVsheet(const std::vector<std::string>& a) {
     };
     SpawnResult r;
     for (bool stamp : {true, false}) {
-        r = run({ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", a[0], "-vf", build(stamp), "-fps_mode", "passthrough", "-frames:v", "1", a[1]}, 300000, 1 << 16);
+        r = run({ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", source, "-vf", build(stamp), "-fps_mode", "passthrough", "-frames:v", "1", "file:" + a[1]}, 300000, 1 << 16);
         if (r.ok && r.exitCode == 0) break;
     }
     if (!r.ok || r.exitCode != 0) return fail("contact sheet failed: " + trim(r.err.substr(0, 300)));

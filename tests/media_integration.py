@@ -7,6 +7,7 @@ No network, downloaded fonts, voice engines or Python media packages are needed.
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -153,6 +154,37 @@ html,body{margin:0;background:#fff;color:#111;font:28px Arial}
         for message in (b"cut off by the frame edge", b"clipped by an overflow:hidden", b"legibility floor",
                         b"has contrast", b" overlaps "):
             assert message in broken.stderr, (message, broken.stderr)
+        # SVG text is sized in viewBox units and painted with fill, and words
+        # that are on the move are visible all the same.
+        lively = out / "svg-and-motion.html"
+        lively.write_text('''<!doctype html><style>
+html,body{margin:0;background:#111}svg{position:absolute;inset:0;width:100vw;height:100vh}
+</style><svg viewBox="0 0 160 90"><text x="30" y="40" font-size="8" fill="#fff">White on dark</text></svg>''')
+        moving = out / "moving.html"
+        moving.write_text('''<!doctype html><style>
+html,body{margin:0;background:#fff;color:#111;font:60px Arial}
+h1{position:absolute;left:200px;top:100px;margin:0;animation:in 2s linear both}@keyframes in{from{transform:translateX(-60px)}}
+</style><h1>Hello</h1>''')
+        # Chrome leaves a socket in its temporary folder when it is stopped.
+        with tempfile.TemporaryDirectory(prefix="pk-", dir="/tmp") as temporary:
+            for page in (lively, moving):
+                seen = subprocess.run([str(binary), "kit", "frame", str(page), str(out / "lively.png"), "--time", "1", "--size", "1280x720"],
+                                      check=True, capture_output=True, timeout=90, env={**os.environ, "TMPDIR": temporary})
+                assert b"no layout or legibility findings" in seen.stderr, (page, seen.stderr)
+            assert not os.listdir(temporary), os.listdir(temporary)
+        # A line of light on black is a title card. Names may look like options
+        # or protocols to ffmpeg.
+        for name, box, code in (("-title.mp4", "drawbox=x=100:y=110:w=60:h=8:color=white:t=fill", 0), ("take-10:30.mp4", "null", 1)):
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=320x240:d=1:r=10", "-vf", box,
+                            "-pix_fmt", "yuv420p", "file:" + name], check=True, cwd=out, timeout=90)
+            checked = subprocess.run([str(binary), "kit", "vcheck", name], cwd=out, capture_output=True, timeout=90)
+            assert checked.returncode == code and (b"black frames" in checked.stdout) == bool(code), checked.stdout
+        subprocess.run([str(binary), "kit", "vsheet", "take-10:30.mp4", "-sheet.png", "--n", "2", "--cols", "2"], check=True, cwd=out, capture_output=True, timeout=90)
+        assert (out / "-sheet.png").read_bytes().startswith(b"\x89PNG")
+        piped = out / "piped.wav"
+        piped.write_bytes(run("ffmpeg", "-v", "error", "-i", str(source), "-f", "wav", "pipe:1"))
+        assert b"1.000s" in kit("audio", piped)
+        kit("mix", mix, "--voice", piped)
         print("media integration: CSS/WAAPI/footage pixels, asset safety, 3D preflight, identity-preserving lint, readability defects, clip edit, H.264/AAC decode and vcheck passed")
 
 
