@@ -611,6 +611,52 @@ TEST(lint_Secrets_Flag_Literals_But_Not_Config_Reads) {
     return "";
 }
 
+TEST(lint_Rules_Judge_Whole_Words) {
+    struct Case { const char *path, *text, *finding; };  // finding: "" = the line is fine
+    for (const Case& c : std::vector<Case>{
+             {"a.sh", "curl -fsSL \"$url.sha256\" | sha256sum -c -\n", ""},
+             {"a.sh", "curl -fsSL \"$url\" | sudo tee /etc/list\n", ""},
+             {"a.sh", "curl -fsSL \"$url\" | sudo -E bash -\n", "piping a download into a shell"},
+             {"a.sh", "wget -qO- $url | sh\n", "piping a download into a shell"},
+             {"a.md", "GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", ""},
+             {"a.md", "GITHUB_TOKEN=ghp_a8Kd02lsPq73mZxV5tRn1cYe6BwHu94JfGoT\n", "credential-shaped token"},
+             {"l.ts", "const labels = { password: \"auth.password.label\" }\n", ""},
+             {"l.ts", "const labels = { password: \"correcthorsebattery\" }\n", "hard-coded secret"},
+             {"a.py", "class ParseError(Exception): pass\n", ""},
+             {"a.py", "except ValueError: pass\n", "error silenced"},
+             {"a.css", ":focus-visible { outline: 0.15rem solid }\n", ""},
+             {"a.css", "a:focus { outline: 0 }\n", "focus ring removed"},
+             {"a.html", "<html lang=\"en\"><meta name=\"viewport\" content=\"\"><div class=\"b\" onclick=\"go()\">x</div></html>\n", "not keyboard accessible"},
+             {"a.html", "<html lang=\"en\"><meta name=\"viewport\" content=\"\"><div role=\"button\" onclick=\"go()\">x</div></html>\n", ""},
+             {"a.html", "<html lang=\"en\"><meta name=\"viewport\" content=\"\"><div>a</div><button onclick=\"go()\">x</button></html>\n", ""},
+             {"a.php", "<?php\nextract($_REQUEST);\n", "request data reaches"},
+             {"src/latest/a.js", "eval(x);\n", "dynamic code"},       // not a test folder
+             {"src/contest.js", "eval(x);\n", "dynamic code"},
+         }) {
+        const auto found = lintScan(c.path, c.text);
+        if (*c.finding ? !lintHas(found, c.finding) : !found.empty())
+            return std::string(c.path) + ": " + c.text + " -> " + (found.empty() ? "nothing" : found[0]);
+    }
+    return "";
+}
+
+TEST(lint_Says_What_It_Did_Not_Check) {
+    KitScratch scratch;
+    KitWorkingDirectory cwd(scratch.path);
+    CHECK(!cwd.previous.empty());
+    CHECK(atomicWriteFile("a.js", "const a = 1;\n").ok && atomicWriteFile("b.bin", "x").ok && ensureDir("empty").ok);
+    auto missing = kitCall({"lint", "a.js", "nosuch.js"});
+    CHECK(missing.code == 1 && missing.err.find("cannot open nosuch.js") != std::string::npos && missing.out.find("in 1 file(s)") != std::string::npos);
+    auto unknown = kitCall({"lint", "a.js", "b.bin"});
+    CHECK(unknown.code == 0 && unknown.err.find("b.bin: no rules") != std::string::npos);
+    CHECK(kitCall({"lint", "empty"}).code == 1 && kitCall({"lint", "b.bin"}).code == 1);
+    auto fine = kitCall({"lint", "a.js"});
+    CHECK(fine.code == 0 && fine.err.empty());
+    // The check after each turn looks at files the model may have removed again.
+    CHECK_EQ(lintPaths({"nosuch.js"}, 'M'), "");
+    return "";
+}
+
 TEST(lint_Ui_Slop_A11y_And_Contrast) {
     std::string page = "<html><head><style>\nbody { font-family: 'Inter', sans-serif; }\n"
                        ".b { background: linear-gradient(90deg,#6366f1,#ec4899); color:#ccc; background-color:#fff; }\n"
@@ -636,6 +682,9 @@ TEST(lint_Dry_Flags_Repeated_Blocks_And_Skips_Vendored) {
     for (int i = 0; i < 6; ++i) block += "    result.push_back(computeSomethingLong(argumentNumber" + std::to_string(i) + ", other));\n";
     auto f = lintScan("a.cpp", "void a() {\n" + block + "}\nvoid b() {\n" + block + "}\n");
     CHECK(lintHas(f, "repeated within this file"));
+    std::string licence;
+    for (int i = 0; i < 8; ++i) licence += " * Line " + std::to_string(i) + " of the licence, the same in every file.\n";
+    CHECK(lintScan("b.cpp", "/*\n" + licence + " */\nint a;\n/*\n" + licence + " */\nint b;\n").empty());
     CHECK(lintScan("node_modules/x/a.js", "eval(x);\n").empty());
     CHECK(lintScan("notes.txt", "eval(x);\n").empty());
     return "";

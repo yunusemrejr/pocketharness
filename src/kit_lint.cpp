@@ -33,8 +33,11 @@ unsigned langOf(const std::string& path) {
     return it == kExt.end() ? 0 : it->second;
 }
 
+// Judges a path by what it is called within the project: that may well live in ~/build or ~/testing.
 bool pathHas(const std::string& path, std::initializer_list<const char*> parts) {
-    std::string p = "/" + toLower(path);
+    std::error_code ec;
+    const std::string here = fs::current_path(ec).string() + "/";
+    std::string p = "/" + toLower(startsWith(path, here) ? path.substr(here.size()) : path);
     for (const char* s : parts)
         if (p.find(s) != std::string::npos) return true;
     return false;
@@ -43,13 +46,16 @@ bool pathHas(const std::string& path, std::initializer_list<const char*> parts) 
 bool vendored(const std::string& p) {
     return pathHas(p, {"/node_modules/", "/vendor/", "/third_party/", "/dist/", "/build/", "/.git/", ".min.", "kit_lint.", "-lock.", "package-lock"});
 }
-bool testy(const std::string& p) { return pathHas(p, {"/test", "/spec", "_test.", ".test.", ".spec.", "/fixtures/", "/examples/", "/mock"}); }
+bool testy(const std::string& p) {
+    return pathHas(p, {"/test/", "/tests/", "/testing/", "/testdata/", "/__tests__/", "/test.", "/test_", "/test-", "_test.", "-test.", ".test.",
+                       "/spec/", "/specs/", "/spec.", "_spec.", "-spec.", ".spec.", "/fixtures/", "/examples/", "/mock/", "/mocks/", "/__mocks__/", "/mock_"});
+}
 
 // ---------------------------------------------------------------------------
 // Rule table. pat: '&' joins groups that must all hold, a leading '!' negates
-// a group, ';' separates alternatives (case-insensitive substrings), a leading
-// '~' on an alternative demands a non-identifier character before it. ctx (if
-// set) must appear somewhere in the file.
+// a group, ';' separates alternatives (case-insensitive substrings), a '~' at
+// the start or end of an alternative demands that no identifier or number goes
+// on there. ctx (if set) must appear somewhere in the file.
 // ---------------------------------------------------------------------------
 struct Rule {
     unsigned langs;
@@ -92,13 +98,13 @@ const Rule kRules[] = {
     {C, 'H', "sec", "scanf(&%s", "unbounded %s read overflows the buffer: add a width specifier"},
     {C, 'M', "sec", "~strcpy(;~strcat(;~sprintf(&!snprintf&!vsnprintf", "unbounded copy: use snprintf / memcpy with a checked length"},
     {C, 'M', "sec", "~system(;~popen(;~mktemp(", "shell/temp-name call: use exec* with an argument vector; mkstemp for temp files"},
-    {SH, 'H', "sec", "curl;wget&| sh;| bash;|sh;|bash;| sudo", "piping a download into a shell runs unverified code: download, verify, then run"},
+    {SH, 'H', "sec", "~curl ;~wget &| sh~;| bash~;|sh~;|bash~;| sudo sh~;| sudo bash~;| sudo -e bash~;| sudo -e sh~", "piping a download into a shell runs unverified code: download, verify, then run"},
     {SH, 'M', "sec", "chmod 777;chmod -r 777;chmod a+rwx", "world-writable permissions: grant the narrowest mode"},
     {SH, 'M', "sec", "~eval ", "eval on shell text re-parses input: avoid it"},
     {GO, 'M', "sec", "md5.new(;sha1.new(;md5.sum(;sha1.sum(", "MD5/SHA-1 are broken for security: use SHA-256+ (bcrypt/argon2 for passwords)"},
     {GO, 'M', "sec", "exec.command(\"sh\";exec.command(\"bash\"", "shell -c with built strings is injectable: exec the program directly"},
     {GO, 'M', "api", "readall(&body", "reading a whole request/response body without a limit: wrap with http.MaxBytesReader / io.LimitReader"},
-    {PHP, 'H', "sec", "eval(;unserialize(&$_;extract($_", "request data reaches code execution/object injection"},
+    {PHP, 'H', "sec", "~eval(;~unserialize(;~extract(&$_", "request data reaches code execution/object injection"},
     {JAVA, 'M', "sec", "runtime.getruntime().exec(;messagedigest.getinstance(\"md5\";messagedigest.getinstance(\"sha-1\";objectinputstream", "unsafe primitive: shell exec, weak hash or Java deserialization"},
     // --- performance / efficiency ---
     {CODE | SQL, 'L', "perf", "select * from;select *from", "SELECT * ships every column: list only what the caller uses"},
@@ -109,13 +115,12 @@ const Rule kRules[] = {
     // --- coding patterns ---
     {PY, 'M', "pattern", "def &=[];= [];={};= {}", "mutable default argument is shared between calls: default to None"},
     {PY, 'M', "pattern", "except:", "bare except swallows KeyboardInterrupt/SystemExit: catch what you can handle"},
-    {PY, 'M', "pattern", "except&pass", "error silenced with pass: handle, log or re-raise"},
+    {PY, 'M', "pattern", "~except~&: pass~", "error silenced with pass: handle, log or re-raise"},
     {JS | JAVA, 'L', "pattern", "catch (e) {};catch(e){};catch {};catch (err) {};catch(err){};catch (exception e) {}", "empty catch hides failures: handle or log"},
     // --- UI / accessibility / anti-slop ---
     {HTML, 'M', "a11y", "<img &>&!alt=", "image without alt text: describe it, or alt=\"\" when decorative"},
     {HTML, 'M', "a11y", "user-scalable=no;maximum-scale=1", "pinch-zoom disabled: low-vision users need it"},
-    {HTML | CSS, 'M', "a11y", "outline:none;outline: none;outline:0;outline: 0", "focus ring removed: restyle :focus-visible instead of hiding it"},
-    {HTML, 'M', "a11y", "<div&onclick=;<span&onclick=;<div&@click;<span&@click", "clickable non-control is not keyboard accessible: use <button> or <a>"},
+    {HTML | CSS, 'M', "a11y", "outline:none;outline: none;outline:0~;outline: 0~", "focus ring removed: restyle :focus-visible instead of hiding it"},
     {HTML, 'L', "a11y", "<a href=\"#\"", "link to nowhere: use a button, or a real target"},
     {HTML, 'M', "slop", "lorem ipsum", "placeholder text: write the real content"},
     {HTML, 'M', "slop", "99.9%;99.99%;10k+;50k+;100k+;1m+;2m+;10m+;trusted by", "invented stat or social proof? use sourced data or a visibly labelled placeholder"},
@@ -125,11 +130,13 @@ const Rule kRules[] = {
 };
 
 bool has(const std::string& l, std::string_view alt) {
-    bool word = !alt.empty() && alt[0] == '~';
-    if (word) alt.remove_prefix(1);
+    const bool starts = !alt.empty() && alt[0] == '~', ends = alt.size() > 1 && alt.back() == '~';
+    if (starts) alt.remove_prefix(1);
+    if (ends) alt.remove_suffix(1);
     if (alt.empty()) return false;
+    auto part = [&](size_t i) { return i < l.size() && (isalnum((unsigned char)l[i]) || l[i] == '_' || l[i] == '.'); };  // l[-1] is past the end
     for (size_t p = 0; (p = l.find(alt, p)) != std::string::npos; ++p)
-        if (!word || p == 0 || !(isalnum((unsigned char)l[p - 1]) || l[p - 1] == '_' || l[p - 1] == '.')) return true;
+        if (!(starts && part(p - 1)) && !(ends && part(p + alt.size()))) return true;
     return false;
 }
 
@@ -219,7 +226,8 @@ bool placeholderish(const std::string& v) {
     return false;
 }
 
-void secrets(const std::string& raw, const std::string& low, int ln, Sink& sink) {
+// `strict` also counts samples: what goes to another model is held back when in doubt.
+void secrets(const std::string& raw, const std::string& low, int ln, Sink& sink, bool strict = false) {
     // Detector regexes and pattern lists name the marker without containing a key.
     if (low.find("-----begin") != std::string::npos && low.find("private key") != std::string::npos && low.find("(?") == std::string::npos &&
         low.find("[^") == std::string::npos && low.find("/-----") == std::string::npos && low.find("[\"") == std::string::npos)
@@ -228,7 +236,10 @@ void secrets(const std::string& raw, const std::string& low, int ln, Sink& sink)
         for (size_t p = 0; (p = raw.find(prefix, p)) != std::string::npos; p += strlen(prefix)) {
             size_t n = 0;
             while (p + strlen(prefix) + n < raw.size() && (isalnum((unsigned char)raw[p + strlen(prefix) + n]) || raw[p + strlen(prefix) + n] == '_' || raw[p + strlen(prefix) + n] == '-')) ++n;
-            if (n >= minLen) return true;
+            const std::string body = toLower(raw.substr(p + strlen(prefix), n));
+            const bool sample = body.find("xxxx") != std::string::npos || body.find("example") != std::string::npos ||
+                                body.find("your") != std::string::npos || body.find_first_not_of(body[0]) == std::string::npos;
+            if (n >= minLen && (strict || !sample)) return true;
         }
         return false;
     };
@@ -250,7 +261,8 @@ void secrets(const std::string& raw, const std::string& low, int ln, Sink& sink)
         if (e == std::string::npos || e - q - 1 < 8) continue;
         std::string lit = raw.substr(q + 1, e - q - 1);
         bool digit = lit.find_first_of("0123456789") != std::string::npos;
-        if (lit.find(' ') == std::string::npos && (digit || lit.size() >= 16)) {
+        const bool label = !digit && lit.find_first_of("./-") != std::string::npos;  // "auth.password.label", "/reset-password"
+        if (lit.find(' ') == std::string::npos && (digit || lit.size() >= 16) && (strict || !label)) {
             sink.add('H', "sec", "hard-coded secret: load it from the environment or a secret store, never the repo", ln);
             return;
         }
@@ -260,7 +272,7 @@ void secrets(const std::string& raw, const std::string& low, int ln, Sink& sink)
 bool credentialMaterial(const std::string& text) {
     Sink sensitive;
     for (const auto& line : splitLines(text)) {
-        secrets(line, toLower(line), 1, sensitive);
+        secrets(line, toLower(line), 1, sensitive, true);
         if (!sensitive.hits.empty()) return true;
     }
     return false;
@@ -377,6 +389,12 @@ void styleChecks(const std::string& content, const std::vector<std::string>& lin
                 sink.add('M', "slop", "glow halo (zero offset, wide blur) is decoration: use a real elevation shadow or none", ln);
         }
         if (L & HTML) {
+            for (const char* open : {"<div ", "<span "})
+                for (size_t p = 0; (p = low.find(open, p)) != std::string::npos; ++p) {
+                    const std::string tag = low.substr(p, low.find('>', p) - p);
+                    if ((tag.find(" onclick=") != std::string::npos || tag.find(" @click") != std::string::npos) && tag.find(" role=") == std::string::npos)
+                        sink.add('M', "a11y", "clickable non-control is not keyboard accessible: use <button> or <a>", ln);
+                }
             for (size_t i = 0; i + 3 < raw.size(); ++i) {
                 unsigned char b0 = raw[i], b1 = raw[i + 1];
                 if ((b0 == 0xF0 && b1 == 0x9F) || (b0 == 0xE2 && (b1 == 0x98 || b1 == 0x9C || b1 == 0x9D || b1 == 0xAD))) {
@@ -471,7 +489,11 @@ void dryScan(DryIndex& idx, const std::string& path, const std::vector<std::stri
         std::string t;
         for (char c : l)
             if (!isspace((unsigned char)c)) t += c;
-        if (t.size() >= 6 && !startsWith(t, "//") && !startsWith(t, "#include") && !startsWith(t, "import")) norm.push_back({ln, t});
+        // Licences, comments and imports are repeated by nature.
+        const std::string line = trim(l) + " ";
+        bool skipped = t.size() < 6 || line.find("= require(") != std::string::npos;
+        for (const char* p : {"//", "/*", "* ", "*/", "#", "import ", "from ", "using ", "use ", "package "}) skipped |= startsWith(line, p);
+        if (!skipped) norm.push_back({ln, t});
     }
     size_t skip = 0;
     for (size_t i = 0; i + W <= norm.size(); ++i) {
@@ -551,8 +573,16 @@ std::vector<std::string> lintScan(const std::string& path, const std::string& co
     return scanOne(path, content, minSev, dry);
 }
 
-std::string lintPaths(const std::vector<std::string>& paths, char minSev) {
-    std::vector<std::string> files;
+namespace {
+struct Coverage {
+    size_t files = 0;
+    std::vector<std::string> gaps;  // what was found but not checked
+    bool failed = false;            // among them one that was asked for by name
+};
+
+std::string lintAll(const std::vector<std::string>& paths, char minSev, Coverage& seen) {
+    constexpr size_t kMaxFiles = 4096;
+    std::vector<std::string> files, named;
     for (const auto& p : paths) {
         std::error_code ec;
         if (fs::is_directory(p, ec)) {
@@ -560,17 +590,30 @@ std::string lintPaths(const std::vector<std::string>& paths, char minSev) {
                 std::string name = it->path().filename().string(), full = it->path().string();
                 if (it->is_directory(ec)) {
                     if ((!name.empty() && name[0] == '.') || vendored(full + "/")) it.disable_recursion_pending();
-                } else if (it->is_regular_file(ec) && langOf(full) && !vendored(full) && files.size() < 600) files.push_back(full);
+                } else if (it->is_regular_file(ec) && langOf(full) && !vendored(full)) files.push_back(full);
             }
-        } else files.push_back(p);
+        } else if (langOf(p) && !vendored(p)) named.push_back(p);
+        else if (!fs::exists(p, ec)) seen.failed = true, seen.gaps.push_back(p + ": no such file");
+        else seen.gaps.push_back(p + (langOf(p) ? ": counts as vendored or generated" : ": no rules for this kind of file"));
     }
+    std::sort(files.begin(), files.end());
+    if (files.size() > kMaxFiles) {
+        seen.gaps.push_back(std::to_string(files.size() - kMaxFiles) + " of " + std::to_string(files.size()) + " files: too many for one run, lint a subfolder");
+        files.resize(kMaxFiles);
+    }
+    files.insert(files.end(), named.begin(), named.end());
     std::sort(files.begin(), files.end());
     DryIndex dry;
     std::string out;
     size_t found = 0, filesHit = 0;
     for (const auto& f : files) {
         auto t = readFileBounded(f, 1 << 20);
-        if (!t.ok) continue;
+        if (!t.ok) {
+            seen.failed |= std::find(named.begin(), named.end(), f) != named.end();
+            seen.gaps.push_back(t.error);  // names the file
+            continue;
+        }
+        ++seen.files;
         auto findings = scanOne(f, t.value, minSev, dry);
         if (findings.empty()) continue;
         ++filesHit;
@@ -579,6 +622,12 @@ std::string lintPaths(const std::vector<std::string>& paths, char minSev) {
     }
     if (found) out += std::to_string(found) + " finding(s) in " + std::to_string(filesHit) + " file(s)\n";
     return out;
+}
+}  // namespace
+
+std::string lintPaths(const std::vector<std::string>& paths, char minSev) {
+    Coverage seen;
+    return lintAll(paths, minSev, seen);
 }
 
 std::vector<Question> qualityQuestions(const std::string& path, const std::string& content,
@@ -705,11 +754,13 @@ int kitLint(const std::vector<std::string>& args) {
     }
     if (sev != 'H' && sev != 'M' && sev != 'L') { fprintf(stderr, "pocket kit: usage: kit lint [PATH...] [--min h|m|l | --all]\n"); return 2; }
     if (paths.empty()) paths.push_back(".");
-    std::string r = lintPaths(paths, sev);
-    if (r.empty()) { printf("clean: no %s findings (security, perf, DRY, UI/a11y, SVG)\n", sev == 'H' ? "high" : "medium+");
-        return 0; }
+    Coverage seen;
+    std::string r = lintAll(paths, sev, seen);
+    for (const auto& gap : seen.gaps) fprintf(stderr, "pocket kit: not checked: %s\n", gap.c_str());
+    if (!seen.files) { fprintf(stderr, "pocket kit: nothing was checked\n"); return 1; }
+    if (r.empty()) printf("clean: no %s findings in %zu file(s) (security, perf, DRY, UI/a11y, SVG)\n", sev == 'H' ? "high" : "medium+", seen.files);
     printf("%s", r.c_str());
-    return r.find("/H]") != std::string::npos ? 1 : 0;
+    return seen.failed || r.find("/H]") != std::string::npos ? 1 : 0;
 }
 
 }  // namespace pocket
