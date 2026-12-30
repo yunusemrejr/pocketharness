@@ -485,6 +485,12 @@ bool stdinReady() {
     return poll(&pfd, 1, 0) > 0;
 }
 
+// More of an escape sequence is certain to come, however slow the link: inside
+// a paste only its end mark counts, and nobody types "ESC [ digit" by hand.
+bool unfinished(const std::string& esc, bool paste) {
+    return paste || (esc.size() > 1 && esc[0] == '[' && isdigit((unsigned char)esc[1]));
+}
+
 // Returns submitted text, or nullopt when the user asked to exit.
 struct EditControl {
     std::function<bool()> pump;  // false when the background turn has finished
@@ -512,6 +518,7 @@ std::optional<std::string> editLine(Editor& ed, const std::function<void()>& dra
         if (inEsc) {
             // Lone ESC vs sequence: wait briefly for more bytes.
             if (!readMore(chunk, 40)) {
+                if (unfinished(esc, paste)) continue;
                 bool lone = esc.empty();
                 endEsc();
                 if (lone && !paste && control) {
@@ -537,6 +544,10 @@ std::optional<std::string> editLine(Editor& ed, const std::function<void()>& dra
             }
         }
         if (control && control->consume && control->consume(chunk)) continue;
+        if (paste && chunk == "\003") {  // the end mark got lost: Ctrl-C still works
+            paste = false;
+            endEsc();
+        }
         for (size_t i = 0; i < chunk.size(); ++i) {
             unsigned char c = (unsigned char)chunk[i];
             if (inEsc) {
@@ -561,6 +572,7 @@ std::optional<std::string> editLine(Editor& ed, const std::function<void()>& dra
                                 ed.insertBytes(&b, 1);
                         }
                         endEsc();
+                        inEsc = c == 0x1b;  // and this may be the terminator's
                     }
                     continue;
                 }
@@ -571,10 +583,10 @@ std::optional<std::string> editLine(Editor& ed, const std::function<void()>& dra
                     continue;
                 }
                 if (esc == "[A" || esc == "OA") {  // Up
-                    if (ed.lines.size() > 1 && ed.row > 0) {
+                    if (ed.row > 0) {
                         --ed.row;
                         ed.col = columnBoundary(ed.lines[ed.row], ed.col);
-                    } else if (ed.lines.size() == 1) {
+                    } else {
                         ed.histPrev();
                     }
                     endEsc();
@@ -582,7 +594,7 @@ std::optional<std::string> editLine(Editor& ed, const std::function<void()>& dra
                     if (ed.row + 1 < ed.lines.size()) {
                         ++ed.row;
                         ed.col = columnBoundary(ed.lines[ed.row], ed.col);
-                    } else if (ed.lines.size() == 1) {
+                    } else {
                         ed.histNext();
                     }
                     endEsc();
@@ -1624,7 +1636,15 @@ std::pair<std::string, std::string> slashParts(const std::string& text) {
     std::string value = trim(text);
     if (value.empty() || value[0] != '/') return {};
     size_t end = value.find_first_of(" \t\r\n");
-    return {toLower(value.substr(0, end)), end == std::string::npos ? "" : trim(value.substr(end))};
+    if (value.substr(0, end).find('/', 1) != std::string::npos) return {};  // a path begins the message
+    std::string command = toLower(value.substr(0, end)), args = end == std::string::npos ? "" : trim(value.substr(end));
+    // "/goal Pause" is the control word, not a goal of that name.
+    static const std::map<std::string, std::vector<std::string>> words = {
+        {"/goal", {"status", "pause", "resume", "clear"}}, {"/queue", {"status", "resume", "clear"}},
+        {"/reminder", {"list", "clear"}}, {"/resume", {"last"}}, {"/sessions", {"last"}}};
+    if (auto it = words.find(command); it != words.end())
+        for (const auto& word : it->second) if (toLower(args) == word) args = word;
+    return {command, args};
 }
 
 bool opensPicker(const Config& cfg, const std::string& text) {
@@ -2031,6 +2051,7 @@ int runTurnInteractive(TuiOpts& opts, Agent& agent, const std::string& input, Sh
 struct PickResult {
     bool submitted = false;
     int index = -1;  // labels index, -1 = none
+    bool moved = false;  // to a row other than the best match for the text
     std::string filter;
 };
 
@@ -2085,10 +2106,17 @@ PickResult pickRaw(const std::string& title, const std::vector<std::string>& lab
             vis = pickFilter(labels, filter);
             sel = 0;
             start = 0;
+            r.moved = false;
             lastFilter = filter;
         }
         if (vis.empty()) sel = 0;
         else if (sel >= vis.size()) sel = vis.size() - 1;
+    };
+    auto move = [&](int by) {
+        sync();
+        if (by > 0) ++sel;  // the next sync() keeps it in range
+        else if (sel > 0) --sel;
+        r.moved = true;
     };
     for (;;) {
         if (g_winch) g_winch = 0;  // redrawn below with the fresh size anyway
@@ -2115,6 +2143,7 @@ PickResult pickRaw(const std::string& title, const std::vector<std::string>& lab
         size_t shown = 0;
         for (size_t k = start; k < vis.size() && shown < (size_t)maxRows; ++k, ++shown) {
             std::string lb = cutBytes(sanitizeTerminal(labels[vis[k]]), maxW);
+            std::replace(lb.begin(), lb.end(), '\t', ' ');  // one row per entry
             if (k == sel)
                 out += col(C_BOLD) + "> " + col(C_REV) + lb + col(C_RESET) + "\033[K\n";
             else
@@ -2138,12 +2167,17 @@ PickResult pickRaw(const std::string& title, const std::vector<std::string>& lab
         std::string chunk;
         if (inEsc) {
             if (!readMore(chunk, 40)) {
+                if (unfinished(esc, paste)) continue;
                 finish();
                 return r;  // lone ESC: cancel
             }
         } else if (!readChunk(chunk)) {
             finish();
             return r;  // EOF: cancel
+        }
+        if (paste && chunk == "\003") {  // as in editLine
+            paste = false;
+            endEsc();
         }
         for (size_t i = 0; i < chunk.size(); ++i) {
             unsigned char c = (unsigned char)chunk[i];
@@ -2155,6 +2189,7 @@ PickResult pickRaw(const std::string& title, const std::vector<std::string>& lab
                         endEsc();
                     } else if (std::string("[201~").compare(0, esc.size(), esc) != 0) {
                         endEsc();
+                        inEsc = c == 0x1b;
                     }
                     continue;
                 }
@@ -2162,12 +2197,10 @@ PickResult pickRaw(const std::string& title, const std::vector<std::string>& lab
                     paste = true;
                     endEsc();
                 } else if (esc == "[A" || esc == "OA") {
-                    sync();
-                    if (sel > 0) --sel;
+                    move(-1);
                     endEsc();
                 } else if (esc == "[B" || esc == "OB") {
-                    sync();
-                    ++sel;
+                    move(1);
                     endEsc();
                 } else if (esc.size() >= 32 || (esc.size() == 1 && esc[0] != '[' && esc[0] != 'O')) {
                     endEsc();
@@ -2210,12 +2243,10 @@ PickResult pickRaw(const std::string& title, const std::vector<std::string>& lab
                     filter.clear();
                     break;
                 case 0x10:
-                    sync();
-                    if (sel > 0) --sel;
+                    move(-1);
                     break;
                 case 0x0e:
-                    sync();
-                    ++sel;
+                    move(1);
                     break;
                 default:
                     if (c >= 0x20 && c != 0x7f) filter.push_back((char)c);
@@ -2302,11 +2333,8 @@ bool prepareSessionResume(TuiOpts& opts, Agent& agent, const std::string& args) 
 // Slash commands. Returns false when the session should end.
 // ---------------------------------------------------------------------------
 bool runCommand(TuiOpts& opts, Agent& agent, const std::string& input) {
-    std::string rest = trim(input.substr(1));
-    size_t sp = rest.find_first_of(" \t\r\n");
-    std::string cmd = sp == std::string::npos ? rest : rest.substr(0, sp);
-    std::string args = sp == std::string::npos ? "" : trim(rest.substr(sp + 1));
-    cmd = toLower(cmd);
+    const auto parts = slashParts(input);
+    const std::string cmd = parts.first.empty() ? "" : parts.first.substr(1), args = parts.second;
 
     auto say = [&](const std::string& s) { writeAll(STDOUT_FILENO, sanitizeTerminal(s)); };
 
@@ -2350,13 +2378,12 @@ bool runCommand(TuiOpts& opts, Agent& agent, const std::string& input) {
             say(col(C_RED) + std::string("error: ") + rm.error + col(C_RESET) + "\n");
             return;
         }
-        if (!hasExplicitContext(*opts.cfg, rm.value.provider.name, rm.value.model)) {
-            // The probe is a blocking network call; Ctrl-C reaches it through
-            // the gate's cancel instead of waiting out the 5s timeout.
+        {
+            // This may ask the provider, a blocking network call; Ctrl-C reaches
+            // it through the gate's cancel instead of waiting out the 5s timeout.
             InputGate gate(g_approval ? g_approval->in : nullptr);
             auto* probeCancel = g_approval && g_approval->in ? g_approval->in->cancel : nullptr;
-            long live = fetchModelContext(rm.value.provider, rm.value.model, probeCancel);
-            if (live > 0) rm.value.context = live;
+            catalogApplyFrom(*opts.cfg, catalogLoad(*opts.cfg), rm.value, probeCancel);
         }
         if (!opts.sessionId.empty()) {
             auto m = sessionLoadMeta(opts.sessionId);
@@ -2402,8 +2429,10 @@ bool runCommand(TuiOpts& opts, Agent& agent, const std::string& input) {
         if (!pr.submitted) return "";
         if (allowMany && pr.filter.find(',') != std::string::npos) return pr.filter;
         if (allowNone && trim(pr.filter) == "-") return "-";
-        if (!pr.filter.empty() && resolveModel(*opts.cfg, pr.filter).ok) return pr.filter;
-        if (pr.index >= 0) return specs[(size_t)pr.index];
+        // What is marked counts. Text alone names a model when it does so
+        // exactly, or when nothing matches it.
+        const bool exact = !pr.moved && std::find(specs.begin(), specs.end(), pr.filter) != specs.end();
+        if (pr.index >= 0 && !exact) return specs[(size_t)pr.index];
         return pr.filter;  // invalid text: the caller reports the precise error
     };
     if (cmd == "model") {
@@ -2541,7 +2570,7 @@ bool runCommand(TuiOpts& opts, Agent& agent, const std::string& input) {
             return true;
         }
         std::string f = toLower(pr.filter);
-        if (!f.empty() && validThinking(f)) setLevel(f);
+        if (!pr.moved && !f.empty() && validThinking(f)) setLevel(f);
         else if (pr.index >= 0) setLevel(kLevels[(size_t)pr.index]);
         else say("usage: /thinking adaptive|auto|off|none|minimal|low|medium|high|xhigh|max\n");
         return true;
@@ -2576,8 +2605,9 @@ bool runCommand(TuiOpts& opts, Agent& agent, const std::string& input) {
     }
     if (cmd == "compact") {
         InputGate gate(g_approval ? g_approval->in : nullptr);
+        const int before = agent.stats().compactions;
         std::string err = agent.compactNow();
-        say(err.empty() ? "compacted.\n" : err + "\n");
+        say(!err.empty() ? err + "\n" : agent.stats().compactions > before ? "compacted.\n" : "nothing to compact yet.\n");
         return true;
     }
     if (cmd == "skills") {
@@ -2800,6 +2830,7 @@ int tuiRun(TuiOpts& opts) {
         if (goalControl) {
             if (args == "pause" || args == "clear") { queue.held = true; queue.continueGoal = false; }
             runCommand(opts, agent, text);
+            g_footerKpi = kpiText(opts, agent, termWidth());
             continue;
         }
         if ((command == "/resume" || command == "/sessions") &&
@@ -2852,6 +2883,7 @@ int tuiRun(TuiOpts& opts) {
                 if (!opts.resumeId.empty()) rc = kTuiResume;
                 break;
             }
+            g_footerKpi = kpiText(opts, agent, termWidth());
         } else {
             bool resume = agent.goalPaused();
             queue.continueGoal = false;
@@ -2943,12 +2975,10 @@ int lineRun(TuiOpts& opts) {
         if (ttyIn) writeAll(STDOUT_FILENO, promptFor(opts, agent));
         if (!std::getline(std::cin, line)) break;
         if (trim(line).empty()) continue;
-        size_t nonspace = line.find_first_not_of(" \t\r\n");
-        if (nonspace != std::string::npos && line[nonspace] == '/') line.erase(0, nonspace);
-        size_t end = line.find_first_of(" \t\r\n");
-        bool goal = toLower(line.substr(0, end)) == "/goal";
-        std::string goalText = goal && end != std::string::npos ? trim(line.substr(end)) : "";
-        if (line[0] == '/' && (!goal || goalText.empty() || goalText == "clear" || goalText == "pause" || goalText == "status")) {
+        cancel.store(false);  // an interrupt ends one turn, not the session
+        const auto [command, goalText] = slashParts(line);
+        const bool goal = command == "/goal";
+        if (!command.empty() && (!goal || goalText.empty() || goalText == "clear" || goalText == "pause" || goalText == "status")) {
             if (!runCommand(opts, agent, line)) break;
             continue;
         }

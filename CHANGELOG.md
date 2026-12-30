@@ -89,6 +89,23 @@ provider entries, and less time spent between model and tool.
 - Fix a rare crash while exiting: the disk watchdog could read a list that was
   just being freed.
 
+**Terminal UI**
+
+- A key other than `y` or `n` at an approval prompt no longer freezes `pocket`. It
+  belongs to your draft, and the question returns when you stop typing.
+- The prompt shows the whole command. Characters a terminal acts on or does not
+  show are spelled out (`\x1b`, `\u202e`), so nothing can hide behind them.
+- The transcript keeps its last lines, your own message among them, when a turn
+  starts, the draft grows or the window changes size.
+- Pickers take the highlighted row even when the typed text is a name itself, and
+  `/model` uses the prices and limits of the catalog, as `/models` did.
+- A message may begin with a path (`/etc/hosts is wrong`), and control words work
+  in any case (`/goal Pause`).
+- With output redirected, Ctrl-C ends one turn instead of all that follow.
+- Pastes that arrive in pieces come through whole, Up and Down pass through
+  history entries of several lines, a code block left open in the reasoning no
+  longer colors the answer, and lines of Chinese or tabs leave no copies behind.
+
 **Kit**
 
 - `kit sym` finds what a project defines: 96% of the definitions Universal Ctags

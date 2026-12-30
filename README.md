@@ -113,7 +113,8 @@ export OPENROUTER_API_KEY=...     # also enables the Span/Jev judges
 
 Slash commands: `/models` (assign main · fast · fallback · review · subagent, fuzzy
 search over the catalog) `/model` `/goal` `/queue` `/thinking` `/double` `/compact` `/reminder` `/undo`
-`/skills` `/mcp` `/session` `/sessions` `/resume` `/brain` `/catalog` `/security` `/help` `/quit`. Keys: Enter submits, Ctrl-J/Alt-Enter newline,
+`/skills` `/mcp` `/session` `/sessions` `/resume` `/brain` `/catalog` `/security` `/help` `/quit`.
+A message may still begin with a path like `/etc/hosts`. Keys: Enter submits, Ctrl-J/Alt-Enter newline,
 Up/Down history, Esc pauses work, Ctrl-C cancels (idle empty prompt quits), Ctrl-D quits.
 Paste is bracketed (multi-line paste never submits early); the pinned bottom
 bar shows the input box, full provider/model/thinking, combined metered cost,
@@ -1044,8 +1045,10 @@ Mechanisms (a few Linux primitives, not a policy framework):
 - **Destructive-command guard**: last-resort screening (`rm -rf .`, `git
   reset --hard`, `git clean -f`, `mkfs`, `dd of=/dev`, fork bombs,
   `chmod -R /`, computed recursive-delete targets, force-pushes, ...) → human `[y/N]` approval in the TUI, fail-closed in
-  `-p` unless `--allow-destructive`. The model can never approve itself.
-- **Terminal sanitization**: ESC/CSI/OSC/C0 stripped from all untrusted
+  `-p` unless `--allow-destructive`. The model can never approve itself. The
+  question waits until you stop typing, and the command is shown with control
+  and invisible characters spelled out.
+- **Terminal sanitization**: ESC/CSI/OSC/C0/C1 stripped from all untrusted
   output before rendering.
 - **Explicit overrides only**: `--allow-read/--allow-write PATH`,
   `--offline`, `--allow-root`, `--allow-destructive`, `--unsafe`.

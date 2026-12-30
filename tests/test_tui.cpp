@@ -929,6 +929,117 @@ TEST(tui_Transcript_Survives_The_Input_Box) {
     return "";
 }
 
+TEST(tui_Picker_Takes_The_Highlighted_Row) {
+    TuiFixture t;
+    CHECK(t.ready());
+    CHECK(t.send("/thinking\r"));
+    CHECK(t.waitFor("filter"));
+    CHECK(t.send("high\033[B\r"));  // "high" is a level too, but not the one marked
+    CHECK(t.waitFor("thinking: xhigh"));
+    CHECK(t.send("/thinking\rhigh\r"));
+    CHECK(t.waitFor("thinking: high"));
+    CHECK(t.send("/model\rorcarouter:z-ai/glm-5.3-fl\r"));  // unfinished, but a valid spec
+    CHECK(t.waitFor("model: orcarouter:z-ai/glm-5.3-flash"));
+    CHECK(t.quit());
+    return "";
+}
+
+TEST(tui_Model_Switch_Uses_The_Catalog) {
+    TuiFixture t;
+    CHECK(t.ready());
+    const std::string state = t.home + "/.local/share/pocketharness";
+    CHECK(ensureDir(state, 0700).ok);
+    CHECK(atomicWriteFile(state + "/catalog.json", R"({"providers":{"orcarouter":{"fetched":1,"models":[{"id":"z-ai/new","ctx":123400,"in":1,"out":2}]}}})", 0600).ok);
+    CHECK(t.send("/model orcarouter:z-ai/new\r"));
+    CHECK(t.waitFor("model: orcarouter:z-ai/new"));
+    CHECK(t.waitFor("/123.4k"));
+    CHECK(t.quit());
+    return "";
+}
+
+TEST(tui_Control_Words_In_Any_Case) {
+    TuiFixture t(80, 24, false, false, true);
+    CHECK(t.ready());
+    CHECK(t.send("/reminder Keep it short.\r"));
+    CHECK(t.waitFor("reminder saved"));
+    CHECK(t.send("/reminder Clear\r"));
+    CHECK(t.waitFor("reminders cleared"));
+    CHECK(t.send("/goal hold\r"));
+    CHECK(t.waitFor("GOAL_RUNNING"));
+    CHECK(t.send("held\r/goal Status\r"));
+    CHECK(t.waitFor("goal: active"));
+    CHECK(t.send("/goal Pause\r"));
+    CHECK(t.waitFor("goal pause requested"));
+    CHECK(t.waitFor("(paused;"));
+    CHECK(t.send("/queue Clear\r"));
+    CHECK(t.waitFor("queue: 0 "));
+    CHECK(t.send("/goal CLEAR\r"));
+    CHECK(t.waitFor("goal: none"));
+    CHECK(t.send("/resume LAST\r"));
+    CHECK(t.waitFor("continuing session: "));
+    CHECK(t.quit());
+    return "";
+}
+
+TEST(tui_Messages_May_Start_With_A_Path) {
+    for (bool lineMode : {false, true}) {
+        TuiFixture t(80, 24, lineMode);
+        CHECK(t.ready());
+        CHECK(t.send("/etc/hosts looks wrong\r"));
+        CHECK(t.waitFor("REPLY:\"/etc/hosts looks wrong\""));
+        CHECK(t.send("/nonsense\r"));
+        CHECK(t.waitFor("unknown command /nonsense"));
+        CHECK(t.quit());
+    }
+    return "";
+}
+
+TEST(tui_Line_Mode_Continues_After_An_Interrupt) {
+    TuiFixture t(80, 24, true);
+    CHECK(t.ready());
+    CHECK(t.send("cancel\n"));
+    CHECK(t.waitFor("CANCEL_RUNNING"));
+    CHECK(t.send("\003"));
+    CHECK(t.send("still there?\n"));
+    CHECK(t.waitFor("REPLY:\"still there?\""));
+    CHECK(t.quit());
+    return "";
+}
+
+TEST(tui_Split_Escape_Sequences_Keep_Their_Meaning) {
+    TuiFixture t;
+    CHECK(t.ready());
+    // Slow links deliver a paste mark in two halves.
+    for (const auto& [first, second] : {std::pair<const char*, const char*>{"\033[20", "0~one\rtwo\033[201~\r"},
+                                        {"\033[200~one\rtwo\033[20", "1~\r"}, {"\033[200~one\rtwo\033", "\033[201~\r"}}) {
+        t.output.clear();
+        CHECK(t.send(first));
+        CHECK(!t.waitFor("REPLY:", 150));
+        CHECK(t.send(second));
+        CHECK(t.waitFor("REPLY:\"one\\ntwo\""));
+    }
+    // One whose end never comes does not lock the keyboard.
+    CHECK(t.send("\033[200~stuck\r"));
+    CHECK(!t.waitFor("REPLY:\"stuck", 100));
+    CHECK(t.send("\003"));
+    CHECK(!t.waitFor("REPLY:\"stuck", 100));
+    CHECK(t.send("free\r"));
+    CHECK(t.waitFor("REPLY:\"free\""));
+    // History passes through entries of several lines and back to the draft.
+    CHECK(t.send("older\r"));
+    CHECK(t.waitFor("REPLY:\"older\""));
+    CHECK(t.send("x\ny\r"));
+    CHECK(t.waitFor("REPLY:\"x\\ny\""));
+    CHECK(t.waitFor("done in"));
+    t.output.clear();
+    CHECK(t.send("draft\033[A\033[A\033[A\r"));  // to its last line, its first, the entry before
+    CHECK(t.waitFor("REPLY:\"older\""));
+    CHECK(t.send("draft\033[A\033[A\033[B\033[B\r"));
+    CHECK(t.waitFor("REPLY:\"draft\""));
+    CHECK(t.quit());
+    return "";
+}
+
 TEST(tui_A_Fence_In_The_Reasoning_Ends_With_It) {
     for (bool lineMode : {false, true}) {
         TuiFixture t(80, 24, lineMode);
