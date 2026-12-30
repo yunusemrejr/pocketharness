@@ -84,6 +84,8 @@ provider entries, and less time spent between model and tool.
 - A new session no longer opens with up to a dozen notes about sessions in the
   same folder that ended long ago. It hears of those at work right now; a resumed
   one also learns which files others changed since it last looked.
+- Resume with the same bytes after long command output in another encoding, which
+  was cut at a different place and so missed the prompt cache.
 - Fix a rare crash while exiting: the disk watchdog could read a list that was
   just being freed.
 

@@ -411,6 +411,19 @@ static size_t utf8ScalarBytes(std::string_view s, size_t pos) {
     return n;
 }
 
+std::string validUtf8(std::string_view s) {
+    std::string out;
+    size_t run = 0;
+    for (size_t i = 0; i < s.size();) {
+        if ((unsigned char)s[i] < 0x80) { ++i; continue; }
+        if (size_t n = utf8ScalarBytes(s, i)) { i += n; continue; }
+        out.append(s, run, i - run);
+        out += "\xef\xbf\xbd";
+        run = ++i;
+    }
+    return out.append(s, run);
+}
+
 void writeEscaped(std::string& out, std::string_view s) {
     out.push_back('"');
     size_t run = 0;  // start of the pending bytes that need no change

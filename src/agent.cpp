@@ -2855,7 +2855,8 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
                 ++workRevision_;
                 linted_ = reviewed_ = false;
             }
-            std::string content = tr.output;
+            // As it will be read back from the session: cut to the same length then.
+            std::string content = json::validUtf8(tr.output);
             if (!tr.ok) content = "TOOL FAILED: " + content;
             std::string observation = trim(tr.output);
             bool explicitFailure = tc.name == "bash" &&

@@ -68,6 +68,9 @@ Result<Value> parse(std::string_view text);
 // broken emoji in a stream must not discard an otherwise good model reply.
 Result<Value> parseWire(std::string_view text);
 
+// The text as it comes back from a trip through JSON: every invalid byte U+FFFD.
+std::string validUtf8(std::string_view s);
+
 // RFC 7386 merge patch: objects merge key by key, null deletes, else replaces.
 void mergePatch(Value& target, const Value& patch);
 

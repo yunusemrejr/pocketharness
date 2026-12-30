@@ -4544,6 +4544,38 @@ TEST(agent_Summaries_Leave_Room_For_Models_That_Always_Think) {
     return "";
 }
 
+TEST(agent_Long_Output_With_Broken_Bytes_Resumes_Unchanged) {
+    std::string home = makeTempDir("pocket-broken-bytes");
+    HomeGuard guard(home);
+    DoubleTools tools;
+    CHECK(tools.ok);
+    auto id = sessionCreate();
+    CHECK(id.ok);
+    CacheScript script;
+    script.reply = [&](size_t n, const ChatRequest&, ChatResponse& r) {
+        if (n == 1) r.calls = {{"c1", "bash", R"({"command":"for i in $(seq 700); do printf 'line %d \\377\\376 caf\\351 \\303\\251\\n' $i; done"})"}};
+        else r.text = "answer";
+    };
+    AgentOpts opts;
+    opts.sessionId = id.value;
+    opts.model = resolveModel(defaultConfig(), "glm").value;
+    opts.tools = &tools.env;
+    opts.request = std::ref(script);
+    {
+        Agent agent(opts);
+        CHECK(agent.runTurn("run it").empty());
+    }
+    const std::string live = json::stringify(buildOpenAiBody(script.seen.back()).at("messages"));
+    CHECK(live.find("wire-capped") != std::string::npos && live.find("\\ufffd") == std::string::npos);
+    Agent resumed(opts);
+    CHECK(resumed.restore(id.value).ok);
+    CHECK(resumed.runTurn("go on").empty());
+    const std::string later = json::stringify(buildOpenAiBody(script.seen.back()).at("messages"));
+    CHECK_EQ(later.substr(0, live.size() - 1), live.substr(0, live.size() - 1));  // the cached prefix
+    rmRf(home);
+    return "";
+}
+
 TEST(agent_Compaction_Shortens_The_Tail_On_A_Small_Window) {
     CacheScript script;
     script.reply = [&](size_t, const ChatRequest&, ChatResponse& r) { r.text = "answer"; };
