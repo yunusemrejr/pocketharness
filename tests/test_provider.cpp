@@ -464,15 +464,20 @@ TEST(provider_Cache_Marks_Move_Without_Rewriting_The_Prefix) {
                                         {"assistant", "done", {}, ""}, withImage,
                                         {"assistant", "", {{"c", "bash", "{}"}}, ""}, {"tool", "", {}, "c"}};
         std::string before;
+        size_t ended = 0;  // messages in the last request
         for (size_t n = 1; n <= all.size(); ++n) {
             if (all[n - 1].role == "assistant" || (n < all.size() && all[n].role == "tool")) continue;  // never sent like that
             req.messages.assign(all.begin(), all.begin() + (long)n);
             const auto body = build();
-            // One marker ends the stable part, one ends the conversation.
-            if (countMarks(body) != 2) return std::string(wire) + ": wrong number of markers at " + std::to_string(n);
-            const auto& last = body.at("messages").at(body.at("messages").size() - 1);
-            if (n < all.size() && !countMarks(last)) return std::string(wire) + ": the newest message is not marked";
-            std::string now = json::stringify(withoutMarks(body.at("messages")));
+            const auto& messages = body.at("messages");
+            // One marker ends the stable part, one the conversation, and one stays
+            // where the last request ended. An empty text cannot be marked.
+            const bool bare = n == all.size() && !anthropic;
+            if (countMarks(body) != (size_t)(ended && !bare ? 3 : 2)) return std::string(wire) + ": wrong number of markers at " + std::to_string(n);
+            if (!bare && !countMarks(messages.at(messages.size() - 1))) return std::string(wire) + ": the newest message is not marked";
+            if (ended && !countMarks(messages.at(ended - 1))) return std::string(wire) + ": the last request cannot be found at " + std::to_string(n);
+            ended = messages.size();
+            std::string now = json::stringify(withoutMarks(messages));
             now.pop_back();  // the closing bracket
             if (!before.empty() && !startsWith(now, before)) return std::string(wire) + ": prefix changed at " + std::to_string(n);
             before = now;

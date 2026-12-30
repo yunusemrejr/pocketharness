@@ -806,11 +806,11 @@ PocketHarness keeps prompt prefixes stable by design:
 - Messages are append-only; skills arrive as tool results at the tail, never
   spliced into the prefix. No timestamps, metrics, or dynamic data pollute
   the prefix. Serialization is deterministic.
-- Endpoints that cache only what is marked get markers on the system prompt and
-  the end of the conversation: every Anthropic-protocol provider, and Claude and
-  Qwen through OpenRouter. The others cache unasked and get no markers.
-  One-off prompts (briefs, audits, reviews) are never marked, since a cache
-  entry nobody reads costs extra.
+- Endpoints that cache only what is marked get markers on the system prompt, the
+  end of the conversation and the end of the previous request: every
+  Anthropic-protocol provider, and Claude and Qwen through OpenRouter. The others
+  cache unasked and get no markers. One-off prompts (briefs, audits, reviews) are
+  never marked, since a cache entry nobody reads costs extra.
 - Requests of a session are pinned to the machine that holds its cache, the way
   each host documents: `session_id` (OpenRouter), `prompt_cache_key` (OpenAI,
   Moonshot, Kimi, Fireworks), `x-grok-conv-id` (xAI), `x-session-affinity`

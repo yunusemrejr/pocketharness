@@ -87,14 +87,14 @@ json::Value cacheMark(const ModelOptions& o) {
     return mark;
 }
 
-// Mark the end of the conversation: the next request finds this entry and pays
-// only for what was added since. The marker moves along; message content must
-// not change shape when it leaves, so callers build blocks for every message.
-// Empty text cannot carry a marker, and neither can a thinking block.
-void markConversationEnd(json::Array& messages, const json::Value& mark) {
-    for (auto m = messages.rbegin(); m != messages.rend(); ++m) {
-        auto content = m->asObj().find("content");
-        if (content == m->asObj().end() || !content->second.isArr()) continue;
+// Mark the end of the first `count` messages. Content must not change shape
+// when the marker moves on, so callers build blocks for every message. Empty
+// text cannot carry a marker, and neither can a thinking block.
+void markEnd(json::Array& messages, size_t count, const json::Value& mark) {
+    while (count-- > 0) {
+        auto& message = messages[count].asObj();
+        auto content = message.find("content");
+        if (content == message.end() || !content->second.isArr()) continue;
         auto& blocks = content->second.asArr();
         for (auto b = blocks.rbegin(); b != blocks.rend(); ++b) {
             const std::string& type = b->at("type").asStr();
@@ -105,6 +105,17 @@ void markConversationEnd(json::Array& messages, const json::Value& mark) {
             return;
         }
     }
+}
+
+// The next request finds the conversation up to a marker and pays only for what
+// was added since. Where the last request ended, before the reply to it, is
+// marked again: some hosts search just 20 blocks back, and ten calls with
+// their results are as many.
+void markConversation(json::Array& messages, const json::Value& mark) {
+    size_t reply = messages.size();
+    while (reply > 0 && messages[reply - 1].at("role").asStr() != "assistant") --reply;
+    if (reply > 0) markEnd(messages, reply - 1, mark);
+    markEnd(messages, messages.size(), mark);
 }
 
 // The level to send when an endpoint only takes some of them: the highest one
@@ -348,7 +359,7 @@ json::Value buildOpenAiBody(const ChatRequest& req, bool withSystem) {
         }
         msgs.push_back(std::move(o));
     }
-    if (marks) markConversationEnd(msgs, cacheMark(opt));
+    if (marks) markConversation(msgs, cacheMark(opt));
     b["messages"] = json::Value(std::move(msgs));
     if (!req.tools.empty()) {
         json::Array tools;
@@ -498,7 +509,7 @@ json::Value buildAnthropicBody(const ChatRequest& req) {
         o["content"] = json::Value(std::move(blocks));
         msgs.push_back(std::move(o));
     }
-    if (marks) markConversationEnd(msgs, cacheMark(opt));
+    if (marks) markConversation(msgs, cacheMark(opt));
     b["messages"] = json::Value(std::move(msgs));
     if (!req.tools.empty()) {
         json::Array tools;

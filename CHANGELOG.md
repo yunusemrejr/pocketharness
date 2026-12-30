@@ -26,6 +26,9 @@ provider entries, and less time spent between model and tool.
 - Mark the system prompt and the end of the conversation for Claude and Qwen
   through OpenRouter, which cache nothing otherwise. In the simulation 90% of
   such a session's prompt is now read from the cache instead of none of it.
+- Mark the end of the previous request as well, so that both `/double` streams
+  share one copy of the conversation, and a round of many parallel calls does not
+  push it out of the 20 blocks that hosts search.
 - `/double` streams send the main loop's tool schemas, so all three share one
   cached conversation.
 - The main model writes compaction summaries inside the cached conversation when

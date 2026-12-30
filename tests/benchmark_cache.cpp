@@ -147,7 +147,7 @@ int main() {
     const char* claude = "claude-opus-4-8";
     const std::vector<Scenario> scenarios = {
         {"claude_openrouter", Kind::Marked, "openrouter", "openai", router, "anthropic/claude-opus-4.8", false, 6, 0, .88},
-        {"claude_openrouter_double", Kind::Marked, "openrouter", "openai", router, "anthropic/claude-opus-4.8", true, 6, 0, .86},
+        {"claude_openrouter_double", Kind::Marked, "openrouter", "openai", router, "anthropic/claude-opus-4.8", true, 6, 0, .90},
         {"claude_openrouter_compaction", Kind::Marked, "openrouter", "openai", router, "anthropic/claude-opus-4.8", false, 10, 24000, .80},
         {"claude", Kind::Marked, "anthropic", "anthropic", "https://api.anthropic.com/v1", claude, false, 6, 0, .94},
         {"claude_double", Kind::Marked, "anthropic", "anthropic", "https://api.anthropic.com/v1", claude, true, 6, 0, .93},

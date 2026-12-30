@@ -206,14 +206,14 @@
       "stored_tokens": 217376
     },
     "claude_openrouter_double": {
-      "cached_tokens": 2368443,
+      "cached_tokens": 2458587,
       "compactions": 0,
-      "hit_percent": 88.7,
+      "hit_percent": 92.1,
       "output_tokens": 54812,
       "prompt_tokens": 2670448,
-      "relative_cost": 887464,
+      "relative_cost": 783798,
       "requests": 96,
-      "stored_tokens": 298219
+      "stored_tokens": 208075
     },
     "per_effort": {
       "cached_tokens": 1421312,

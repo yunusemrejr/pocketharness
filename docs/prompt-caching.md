@@ -24,7 +24,7 @@ Baseline: `b4824a7`. Both versions ran the
 | Provider | Session | Read from cache before | after | Cost |
 | --- | --- | ---: | ---: | ---: |
 | Claude through OpenRouter | plain | 0% | 90.0% | −75% |
-| | `/double` | 0% | 88.7% | −70% |
+| | `/double` | 0% | 92.1% | −73% |
 | | four compactions | 0% | 84.2% | −65% |
 | Claude, Anthropic API | plain | 96.5% | 96.5% | 0% |
 | | `/double` | 84.9% | 96.1% | −30% |
@@ -49,6 +49,11 @@ prefix does not go unnoticed.
 
 - Claude and Qwen through OpenRouter cache nothing unless the request marks it,
   and pocket sent no markers there.
+- Besides the end of the conversation, the end of the previous request stays
+  marked. The two `/double` streams reason at another level than the main loop,
+  and this is where their common part ends, so they share one copy of it. The
+  marker also keeps the conversation within reach when a round adds more than 20
+  blocks: ten parallel calls with their results, on hosts that count each one.
 - The two `/double` streams sent no tool schemas. Schemas come first in a
   prompt, so neither stream could read what the main loop had cached.
 - A compaction summary was a separate request that paid full price for an
