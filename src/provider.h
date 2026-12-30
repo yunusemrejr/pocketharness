@@ -238,6 +238,9 @@ Result<std::string> providerApiKey(const ProviderCfg& prov);
 // a per-request parent-only dir under the state dir; nothing caller-visible.
 Result<ChatResponse> chatRequest(const ChatRequest& req, const ChatCallbacks& cb);
 
+// Delete what requests left behind when pocket crashed more than a day ago.
+// Up to version 0.13.4 that included a file with the API key.
+void sweepRequestFolders();
 // True when the system curl binary is runnable.
 bool curlAvailable();
 

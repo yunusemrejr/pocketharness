@@ -752,11 +752,10 @@ restored by `--resume`); new sessions start from config unless `-m`/`-t` say
 otherwise, so concurrent sessions never affect each other.
 HTTPS is done by invoking the installed **`curl` binary** (argv-based, never
 shell strings, HTTPS-only protocol lock + TLS 1.2+ for `https://` URLs).
-Per request, the harness stages the body and curl's settings (`-K` config,
-0600: URL, headers and key) in a fresh parent-only directory under the state
-dir; the key never appears in argv, logs, sessions, child environments, or
-any child-visible filesystem. The staging dir is unlinked after each
-request. PocketHarness ships no TLS/HTTP stack of its own.
+Per request, the harness stages the body in a fresh parent-only directory
+under the state dir, which is unlinked afterwards. URL, headers and key reach
+curl through a pipe (`-K -`): the key never appears in a file, argv, logs,
+sessions or child environments. PocketHarness ships no TLS/HTTP stack of its own.
 
 Failed requests retry with backoff instead of failing the turn: transport
 errors and HTTP 429/5xx are retried up to 4 attempts (1s/2s/4s cooldowns,
@@ -1024,7 +1023,7 @@ Mechanisms (a few Linux primitives, not a policy framework):
   mise or asdf receive read/execute access to that runtime directory only;
   the containing home directory and other versions remain outside the grant.
 - **Key broker, not key sharing**: provider keys live only in the parent's
-  environment and per-request 0600 staging. No keyfile is ever handed to a
+  memory and in the pipe to `curl`. No keyfile is ever handed to a
   model tool child, no session id / depth / parent flag travels via env (a recursive
   `pocket` reads those from `$TMPDIR/pocket.parent`), and keys never appear
   in argv, logs, or session files.

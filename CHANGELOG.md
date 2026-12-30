@@ -64,6 +64,9 @@ provider entries, and less time spent between model and tool.
 - Show the first error of a broken stream, not the last, and which field of a
   request a server objects to. Say so when no connection came about in time.
 - Keep every digit of whole numbers beyond 2^53, such as ids of posts and chats.
+- Hand the API key to `curl` through a pipe. It was in a private file during each
+  request, which stayed when `pocket` crashed or the power failed. Files left that
+  way are deleted at the next start, once they are a day old.
 - Mask keys that a provider repeats in its errors, which end up in session files,
   and refuse credentials in `body`, where other processes could read them.
 - Name misspelled config keys instead of ignoring them.

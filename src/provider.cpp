@@ -12,7 +12,9 @@
 
 #include <cstdio>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -1136,10 +1138,10 @@ Result<std::vector<std::string>> requestHeaders(const ProviderCfg& p, const std:
     return Headers::Ok(std::move(out));
 }
 
-// Per-request secret staging: stateDir()/curl-<pid>-<tag>, mode 0700.
+// Per-request staging: stateDir()/curl-<pid>-<tag>, mode 0700.
 // The state dir is granted to NO child profile, so only the provider-curl
-// child (whose profile grants exactly this dir) can read the header file;
-// tool children can never reach it. Unlinked + rmdir'd after each request.
+// child (whose profile grants exactly this dir) can read the request; tool
+// children can never reach it. Unlinked + rmdir'd after each request.
 std::string provStaging(const std::string& tag) {
     if (!ensureDir(stateDir(), 0700).ok) return "";
     std::string d = stateDir() + "/curl-" + std::to_string((long)getpid()) + "-" + tag;
@@ -1180,7 +1182,7 @@ HttpReply httpCall(const HttpCall& call) {
     auto fail = [&](std::string why) { reply.error = std::move(why); return std::move(reply); };
     if (call.cancel && call.cancel->load()) { reply.cancelled = true; return fail("cancelled"); }
     // A URL parameter or header may be a credential, and argv is readable
-    // through /proc: both travel in a private config file instead.
+    // through /proc: both reach curl through a pipe, and no file ever holds them.
     std::string conf;
     bool clean = curlOption(conf, "url", call.url);
     for (const auto& h : call.headers) clean = clean && curlOption(conf, "header", h);
@@ -1193,20 +1195,20 @@ HttpReply httpCall(const HttpCall& call) {
     // is deliberately unreachable to it.)
     std::string stage = provStaging(randHex(4));
     if (stage.empty()) return fail("cannot stage request");
-    const std::string confPath = stage + "/curl.conf", bodyPath = stage + "/req.json", headerPath = stage + "/resp.hdr";
+    const std::string bodyPath = stage + "/req.json", headerPath = stage + "/resp.hdr";
     struct Cleanup {  // also covers a throwing onBody callback
-        const std::string &a, &b, &c, &dir;
-        ~Cleanup() { unlink(a.c_str()); unlink(b.c_str()); unlink(c.c_str()); rmdir(dir.c_str()); }
-    } cleanup{confPath, bodyPath, headerPath, stage};
-    if (!writeNewFile(confPath, conf).ok || (!call.body.empty() && !writeNewFile(bodyPath, call.body).ok))
-        return fail("cannot stage request");
+        const std::string &a, &b, &dir;
+        ~Cleanup() { unlink(a.c_str()); unlink(b.c_str()); rmdir(dir.c_str()); }
+    } cleanup{bodyPath, headerPath, stage};
+    if (!call.body.empty() && !writeNewFile(bodyPath, call.body).ok) return fail("cannot stage request");
     SpawnOpts o;
     o.exe = "curl";
+    o.stdinData = std::move(conf);
     o.env = providerEnv(stage);
     o.argv = {"curl", "--disable",  // never read ambient ~/.curlrc
               "-sS", "-N",          // no buffering: SSE chunks must reach us as generated
               "--no-progress-meter", "--globoff", "--connect-timeout", std::to_string(call.connectTimeoutSec),
-              "--max-time", std::to_string((double)std::max(1L, call.timeoutMs) / 1000), "-K", confPath, "-D", headerPath};
+              "--max-time", std::to_string((double)std::max(1L, call.timeoutMs) / 1000), "-K", "-", "-D", headerPath};
     if (!call.method.empty()) o.argv.insert(o.argv.end(), {"-X", call.method});
     if (!call.body.empty()) o.argv.insert(o.argv.end(), {"--data-binary", "@" + bodyPath});
     // HTTPS-only protocol set and modern TLS. Plain http exists only for
@@ -1272,6 +1274,16 @@ bool sleepCancellable(long ms, std::atomic<bool>* cancel) {
         if (cancel && cancel->load()) return false;
         if (nowMs() >= end) return true;
         nanosleep(&ts, nullptr);
+    }
+}
+
+void sweepRequestFolders() {
+    const auto old = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(stateDir(), ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code failed;
+        if (startsWith(it->path().filename().string(), "curl-") && it->last_write_time(failed) < old && !failed)
+            std::filesystem::remove_all(it->path(), failed);
     }
 }
 

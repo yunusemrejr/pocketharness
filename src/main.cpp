@@ -551,8 +551,8 @@ int pocketMain(int argc, char** argv) {
 
     // --- session scratch: TMPDIR, fake HOME, parent-state file ---
     // No key material is ever staged here: this dir is child-visible, so it
-    // may only hold non-secret staging. Provider header files live in a
-    // per-request parent-only dir under the state dir (see provStaging).
+    // may only hold non-secret staging. Requests are staged in a parent-only
+    // dir under the state dir (see provStaging).
     ScratchDir scratch("pocket-" + sessionId);
     const std::string& sessionTmp = scratch.path;
     if (sessionTmp.empty()) {
@@ -578,7 +578,10 @@ int pocketMain(int argc, char** argv) {
     // Catalog: live window/reasoning/prices; daily background refresh.
     const auto catalog = catalogLoad(cfg);
     catalogApplyFrom(cfg, catalog, model);
-    if (depth == 0) catalogRefreshIfStale(cfg);
+    if (depth == 0) {
+        catalogRefreshIfStale(cfg);
+        sweepRequestFolders();
+    }
 
     // Stage this binary on the sandbox PATH: `pocket kit` and recursive
     // `pocket -p` must work inside confinement, wherever pocket is installed.

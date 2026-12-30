@@ -966,8 +966,8 @@ void childEnterSandbox(const ChildSpec& spec) {
     if (spec.providerCurl) {
         // Trusted harness networking: NOT unconfined. Minimal profile: system
         // read-only, staging dir read-write, network allowed, foreign-arch
-        // syscalls killed, tight rlimits. A compromised curl sees no keys
-        // (header file holds one redacted-shaped bearer) and no filesystem.
+        // syscalls killed, tight rlimits. A compromised curl sees the key of
+        // its own request, no other, and none of your files.
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
             childWarn("provider PR_SET_NO_NEW_PRIVS failed; refusing to run");
             _exit(127);

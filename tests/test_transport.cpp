@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <thread>
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -89,6 +90,38 @@ TEST(transport_Throwing_Callback_Cleans_Private_Request_Staging) {
     closedir(staged);
     CHECK(!leaked && server.requests.size() == 1);
     rmRf(dir);
+    return "";
+}
+
+// Whatever ends pocket in mid-request must not leave a key on the disk.
+TEST(transport_No_File_Holds_The_Key) {
+    std::string dir = makeTempDir("pocket-http-key");
+    HomeGuard hg(dir);
+    EnvGuard fakeKey("POCKET_FIXTURE_KEY", "fixture-only-credential");
+    int files = 0, holding = 0;
+    LocalServer server(1, [&](size_t, const std::string&) {
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
+            if (!entry.is_regular_file()) continue;
+            ++files;
+            holding += readFileBounded(entry.path().string(), 1 << 20).value.find("fixture-only") != std::string::npos;
+        }
+        return http("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+    });
+    auto req = requestFor(server);
+    req.model.provider.keyEnv = "POCKET_FIXTURE_KEY";
+    CHECK(chatRequest(req, {}).ok);
+    server.join();
+    CHECK(server.requests.at(0).find("Authorization: Bearer fixture-only-credential") != std::string::npos);
+    CHECK(files > 0 && holding == 0);
+    // Older versions did write it, and a crash left it there.
+    const std::string crashed = stateDir() + "/curl-1-old", running = stateDir() + "/curl-2-new";
+    for (const std::string& stage : {crashed, running})
+        CHECK(ensureDir(stage, 0700).ok && atomicWriteFile(stage + "/curl.conf", "key").ok);
+    std::filesystem::last_write_time(crashed, std::filesystem::file_time_type::clock::now() - std::chrono::hours(25));
+    sweepRequestFolders();
+    CHECK(!std::filesystem::exists(crashed) && std::filesystem::exists(running));
+    rmRf(dir);
+    sweepRequestFolders();  // no state dir yet
     return "";
 }
 
