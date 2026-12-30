@@ -48,6 +48,11 @@ provider entries, and less time spent between model and tool.
 - Summarize and resend a prompt that exceeds the model's real window, keep reply
   budgets below what the model can produce, and report refusals as such. Claude's
   server-side fallbacks work when switched on through `headers` and `body`.
+- Send a request that is too large in bytes (HTTP 413) again without its images
+  before shortening the conversation. A context error of the `fallback` model no
+  longer shrinks the main model's window or ends the turn.
+- Give summaries of models that always think a second try with more room, then
+  use the native digest, instead of giving up with "compaction failed".
 - Show the first error of a broken stream, not the last, and which field of a
   request a server objects to.
 - Mask keys that a provider repeats in its errors, which end up in session files,

@@ -278,7 +278,7 @@ class Agent {
     // to a single stream), "cancelled", or a persistence error.
     std::string runDoublePass();
     void recordOutcome(const std::string& scope, const std::string& reason, const std::string& detail);
-    Result<ChatResponse> requestOnce();
+    Result<ChatResponse> requestOnce(bool mayShorten = true);
     ChatRequest conversationRequest(const ResolvedModel& m) const;
     void noteCache(const ChatRequest& req, const ChatResponse& r);
     std::string cheapestEffort(const ResolvedModel& m, const std::string& wanted) const;

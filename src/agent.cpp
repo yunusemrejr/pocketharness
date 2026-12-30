@@ -129,6 +129,22 @@ void unbindReplay(std::vector<ChatMessage>& msgs, size_t from) {
         if (claudeTraits(key.substr(key.find(':') + 1)).bindsReplay) msgs[i].replay = json::Value{};
     }
 }
+
+// Leave the newest `keep` images; their messages say what happened to the
+// rest. Returns the first message that changed, msgs.size() for none.
+size_t dropImages(std::vector<ChatMessage>& msgs, size_t keep, const std::string& what) {
+    size_t edited = msgs.size();
+    for (size_t i = msgs.size(); i-- > 0;) {
+        auto& images = msgs[i].images;
+        const size_t drop = images.size() - std::min(keep, images.size());
+        keep -= images.size() - drop;
+        if (!drop) continue;
+        images.erase(images.begin(), images.begin() + (long)drop);
+        msgs[i].content += "\n[" + std::to_string(drop) + " " + what + "]";
+        edited = i;
+    }
+    return edited;
+}
 }  // namespace
 
 Agent::Agent(AgentOpts opts) : opts_(std::move(opts)) {
@@ -735,15 +751,16 @@ bool isVisionRejection(const std::string& err) {
            (e.find("support") != std::string::npos || e.find("vision") != std::string::npos ||
             e.find("multimodal") != std::string::npos || e.find("not allowed") != std::string::npos);
 }
+// What an overflow error proves about a window: the size it names, else that
+// it is smaller than what was sent. HTTP 413 counts bytes, not tokens.
+long provenWindow(const std::string& error, long sent, long believed) {
+    long limit = contextLimitFromError(error);
+    if (limit < 0) limit = startsWith(error, "HTTP 413") ? believed : sent;
+    return std::min(believed, std::max(1024L, limit));
+}
+
 bool stripImages(std::vector<ChatMessage>& msgs) {
-    bool any = false;
-    for (auto& m : msgs) {
-        if (m.images.empty()) continue;
-        m.content += "\n[" + std::to_string(m.images.size()) + " image(s) omitted: this model has no image input]";
-        m.images.clear();
-        any = true;
-    }
-    return any;
+    return dropImages(msgs, 0, "image(s) omitted: this model has no image input") < msgs.size();
 }
 }  // namespace
 
@@ -760,7 +777,7 @@ ChatRequest Agent::conversationRequest(const ResolvedModel& m) const {
     return req;
 }
 
-Result<ChatResponse> Agent::requestOnce() {
+Result<ChatResponse> Agent::requestOnce(bool mayShorten) {
     std::string bad = validateHistory(messages_);
     if (!bad.empty()) return Result<ChatResponse>::Err("corrupt conversation history: " + bad);
     const ResolvedModel* selected = &opts_.model;
@@ -857,17 +874,30 @@ Result<ChatResponse> Agent::requestOnce() {
         rejected = !r.ok && (startsWith(r.error, "HTTP 400") || startsWith(r.error, "HTTP 422"));
     }
     // Too long for the model is not an outage: the caller shortens the history.
-    if (!r.ok && isContextOverflow(r.error) && compactCutPoint(messages_) < messages_.size()) return r;
-    if ((transient || rejected) && !opts_.fallback.empty() && opts_.fallback[0].spec != opts_.model.spec && budgetLeft()) {
-        if (contextUsed() >= opts_.fallback[0].context)
-            return Result<ChatResponse>::Err(r.error + "; fallback context window is too small for this conversation");
-        if (opts_.onNotice) opts_.onNotice("main model failed (" + r.error.substr(0, 100) + "); using fallback " + opts_.fallback[0].spec);
-        req.model = opts_.fallback[0];
-        req.maxTokens = std::min(req.maxTokens, std::max(1L, req.model.context - contextUsed()));
-        used = &opts_.fallback[0];
-        ++stats_.fallbacks;
-        usageSeen = false;
-        r = send();
+    const bool overflow = !r.ok && isContextOverflow(r.error);
+    if (overflow && mayShorten) return r;
+    if ((transient || rejected || overflow) && !opts_.fallback.empty() && opts_.fallback[0].spec != opts_.model.spec && budgetLeft()) {
+        auto& fallback = opts_.fallback[0];
+        bool fits = contextUsed() < fallback.context;
+        if (fits) {
+            if (opts_.onNotice) opts_.onNotice("main model failed (" + r.error.substr(0, 100) + "); using fallback " + fallback.spec);
+            const long budget = req.maxTokens;
+            req.model = fallback;
+            req.maxTokens = std::min(budget, std::max(1L, fallback.context - contextUsed()));
+            used = &fallback;
+            ++stats_.fallbacks;
+            usageSeen = false;
+            auto second = send();
+            fits = second.ok || !isContextOverflow(second.error);
+            if (fits) r = std::move(second);
+            else {  // that says nothing about the main model's window
+                fallback.context = provenWindow(second.error, contextUsed(), fallback.context);
+                req.model = opts_.model;
+                req.maxTokens = budget;
+                used = &opts_.model;
+            }
+        }
+        if (!fits) r.error += "; fallback context window is too small for this conversation";
     }
     // Same-model recovery: errors that surfaced after streaming began (or
     // outlived the provider's own retries) get two more calm attempts.
@@ -901,10 +931,16 @@ Result<ChatResponse> Agent::requestOnce() {
 // than configured, or text that takes more tokens than estimated. Remember the
 // real size for this session and summarize. False when that changes nothing.
 bool Agent::recoverFromOverflow(const std::string& error) {
-    long limit = contextLimitFromError(error);
-    if (limit < 0) limit = contextUsed();
-    if (limit < opts_.model.context) {
-        opts_.model.context = std::max(1024L, limit);
+    if (startsWith(error, "HTTP 413"))  // pictures are most of the bytes
+        if (size_t edited = dropImages(messages_, 0, "image(s) dropped: the request was too large; read a smaller version to inspect"); edited < messages_.size()) {
+            invalidateContextEstimate();
+            cache_.hit = 0;
+            unbindReplay(messages_, edited);
+            if (opts_.onNotice) opts_.onNotice("request too large for " + opts_.model.spec + "; resending without images");
+            return true;
+        }
+    if (const long window = provenWindow(error, contextUsed(), opts_.model.context); window < opts_.model.context) {
+        opts_.model.context = window;
         if (opts_.onNotice)
             opts_.onNotice(opts_.model.spec + " holds about " + std::to_string(opts_.model.context) +
                            " tokens, less than configured (set \"context\" for it in config.json); summarizing older work");
@@ -1109,25 +1145,26 @@ std::string Agent::compactNow() {
     req.model = opts_.fast.empty() ? opts_.model : opts_.fast[0];  // cheaper summarizer when set
     req.system = "You summarize an agent's work log for continuation. You never act, call tools or "
                  "continue the work. Output only the summary as plain markdown.";
-    req.messages = {ChatMessage{"user", old, {}, ""}};
+    req.messages = {ChatMessage{"user", "", {}, ""}};
     req.thinking = "off";
     req.stream = false;
     req.reusePrefix = false;
-    req.maxTokens = std::min(2048L, completionBudget());
-    // Reserve prompt/schema overhead on small local context windows too.
-    req.maxTokens = std::min(req.maxTokens, std::max(1L, req.model.context / 4));
-    size_t maxChars = (size_t)std::max(1L, req.model.context - req.maxTokens - 512) * 3;
-    size_t anchorChars = std::min(constraints.size(), maxChars / 2);
     // The previous summary carries intermediate requirement amendments and
     // older verified evidence. Tail clipping must never silently remove it.
     std::string previous = messages_.front().replay.at("compact_summary").asStr();
     if (!previous.empty()) previous = "[Previous summary: preserve its requirements and verified findings]\n" + previous;
-    previous = previous.substr(0, std::min<size_t>(24000, (maxChars - anchorChars) / 2));
-    size_t recentChars = maxChars - anchorChars - previous.size();
-    if (old.size() > recentChars) old = old.substr(old.size() - recentChars);
-    old = constraints.substr(0, anchorChars) + previous + old;
-    // The instruction follows the log: models obey the last thing they read.
-    req.messages[0].content = "<work_log>\n" + old + "\n</work_log>\n\n" + kCompactAsk;
+    auto compose = [&](long budget) {
+        // Reserve prompt/schema overhead on small local context windows too.
+        req.maxTokens = std::min({budget, completionBudget(), std::max(1L, req.model.context / 4)});
+        const size_t maxChars = (size_t)std::max(1L, req.model.context - req.maxTokens - 512) * 3;
+        const size_t anchor = std::min(constraints.size(), maxChars / 2);
+        const size_t earlier = std::min({previous.size(), (size_t)24000, (maxChars - anchor) / 2});
+        const size_t recent = std::min(old.size(), maxChars - anchor - earlier);
+        // The instruction follows the log: models obey the last thing they read.
+        req.messages[0].content = "<work_log>\n" + constraints.substr(0, anchor) + previous.substr(0, earlier) +
+                                  old.substr(old.size() - recent) + "\n</work_log>\n\n" + kCompactAsk;
+    };
+    compose(2048);
     ChatCallbacks cb;
     cb.cancel = opts_.cancel;
     cb.onNotice = opts_.onNotice;
@@ -1142,8 +1179,11 @@ std::string Agent::compactNow() {
         int64_t t0 = nowMs();
         auto r = opts_.request(req, cb);
         if (!r.ok) {
-            if (attempt == 0 && !(opts_.cancel && opts_.cancel->load())) return "compaction failed: " + r.error;
-            break;
+            const bool cut = r.error.find("output limit reached") != std::string::npos;
+            if (attempt == 0 && !cut && !(opts_.cancel && opts_.cancel->load())) return "compaction failed: " + r.error;
+            if (attempt || !cut) break;
+            compose(8192);  // a model that cannot stop thinking spent it all on that
+            continue;
         }
         if (!usageSeen) recordResponse(r.value, nowMs() - t0, &req.model, true);
         text = cleanSummary(r.value.text);
@@ -1202,18 +1242,8 @@ void Agent::pushUser(const std::string& text) {
         if (total > 12) {
             invalidateContextEstimate();
             cache_.hit = 0;  // what follows the first edit has to be read again
-            size_t keep = um.images.size() >= 4 ? 0 : 4 - um.images.size(), edited = messages_.size();
-            for (size_t i = messages_.size(); i-- > 0;) {
-                auto& m = messages_[i];
-                if (m.images.empty()) continue;
-                if (keep >= m.images.size()) { keep -= m.images.size(); continue; }
-                size_t drop = m.images.size() - keep;
-                m.images.erase(m.images.begin(), m.images.begin() + (long)drop);
-                keep = 0;
-                m.content += "\n[" + std::to_string(drop) + " older image(s) dropped from context; read the file again to re-inspect]";
-                edited = i;
-            }
-            unbindReplay(messages_, edited);
+            unbindReplay(messages_, dropImages(messages_, um.images.size() >= 4 ? 0 : 4 - um.images.size(),
+                                               "older image(s) dropped from context; read the file again to re-inspect"));
         }
     }
     messages_.push_back(std::move(um));
@@ -2730,9 +2760,10 @@ std::string Agent::runTurnImpl(const std::string& userText, bool continuation) {
             return "context budget exhausted; narrow the input, /compact, or use a larger context window";
 
         auto response = requestOnce();
-        if (!response.ok && isContextOverflow(response.error) && overflows < 2) {
-            ++overflows;
-            if (recoverFromOverflow(response.error)) continue;
+        if (!response.ok && isContextOverflow(response.error)) {
+            if (overflows < 2 && (++overflows, recoverFromOverflow(response.error))) continue;
+            // Nothing left to shorten here. The fallback may hold more.
+            if (!opts_.fallback.empty()) response = requestOnce(false);
         }
         // Reasoning-only (empty) replies are a model quirk, not a verdict:
         // nudge twice, then give up with the provider's error.

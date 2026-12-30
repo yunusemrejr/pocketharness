@@ -727,7 +727,8 @@ effort parameters.
 wrong max-token parameter, more reply tokens than the model can produce), the
 harness records what that model accepts in `brain.json` and retries, so the next
 session gets it right at once. A prompt that turns out too long for the model is summarized
-and sent again, and its real window is remembered for the session. Per-route EWMA
+and sent again, and its real window is remembered for the session; one refused for
+its size in bytes (HTTP 413) first goes out again without images. Per-route EWMA
 health (provider, model and explicit routing; week-old data expires) is tracked
 the same way (`/brain`), so two models behind one gateway are judged separately.
 

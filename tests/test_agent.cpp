@@ -4449,6 +4449,101 @@ TEST(agent_Context_Overflow_Is_Compacted_Not_Rerouted) {
     return "";
 }
 
+TEST(agent_Request_Too_Large_Is_About_Bytes) {
+    std::string home = makeTempDir("pocket-too-large");
+    HomeGuard guard(home);
+    CHECK(atomicWriteFile(home + "/shot.png", std::string("\x89PNG\r\n\x1a\nPAYLOAD", 15)).ok);
+    CacheScript script;
+    size_t limit = 1000;  // messages; a proxy in front of the model counts bytes
+    script.reply = [&](size_t, const ChatRequest& req, ChatResponse& r) {
+        for (const auto& m : req.messages) if (!m.images.empty()) r.error = "HTTP 413: Request Entity Too Large";
+        if (req.messages.size() > limit) r.error = "HTTP 413";
+        r.text = req.messages.back().content.find("Summarize the work log") != std::string::npos ? "SUMMARY" : "answer";
+    };
+    AgentOpts opts;
+    opts.model = resolveModel(defaultConfig(), "glm").value;
+    opts.model.context = 1000000;
+    opts.request = std::ref(script);
+    Agent agent(opts);
+    for (int i = 0; i < 6; ++i) CHECK(agent.runTurn("question " + std::to_string(i)).empty());
+    CHECK(agent.attachImage(home + "/shot.png").empty());
+    CHECK(agent.runTurn("what is on the screen?").empty());
+    CHECK_EQ(script.seen.size(), (size_t)8);  // refused once, then sent without the picture
+    CHECK(script.seen.back().messages.back().content.find("1 image(s) dropped: the request was too large") != std::string::npos);
+    CHECK_EQ(agent.stats().compactions, 0);
+    // Nothing but text: a shorter history helps, a smaller window would not.
+    limit = 12;
+    CHECK(agent.runTurn("one more").empty());
+    CHECK_EQ(agent.stats().compactions, 1);
+    CHECK_EQ(agent.contextMax(), 1000000L);
+    rmRf(home);
+    return "";
+}
+
+TEST(agent_Overflow_Of_The_Fallback_Is_Its_Own) {
+    std::string home = makeTempDir("pocket-fallback-window");
+    HomeGuard guard(home);
+    CacheScript script;
+    AgentOpts opts;
+    opts.model = resolveModel(defaultConfig(), "glm").value;
+    opts.model.context = 200000;
+    opts.fallback = {resolveModel(defaultConfig(), "deepseek").value};
+    opts.request = std::ref(script);
+    opts.recoverDelayMs = 1;
+    int down = 1, fallbacks = 0;
+    script.reply = [&](size_t, const ChatRequest& req, ChatResponse& r) {
+        r.text = "answer";
+        if (req.model.spec != opts.model.spec) { ++fallbacks; r.error = "HTTP 400: This model's maximum context length is 2048 tokens."; }
+        else if (down > 0) { --down; r.error = "HTTP 503: down for a moment"; }
+    };
+    Agent agent(opts);
+    CHECK(agent.runTurn("question").empty());  // the main model gets another try
+    CHECK_EQ(script.seen.back().model.spec, opts.model.spec);
+    CHECK_EQ(fallbacks, 1);
+    CHECK_EQ(agent.contextMax(), 200000L);
+    CHECK_EQ(agent.stats().compactions, 0);
+    CHECK(agent.runTurn("a long one: " + std::string(9000, 'x')).empty());
+    down = 1;
+    CHECK(agent.runTurn("again").empty());
+    CHECK_EQ(fallbacks, 1);  // known to be too small by now
+    // The other way round: what the main model cannot even summarize any more
+    // may still fit the fallback.
+    script.reply = [&](size_t, const ChatRequest& req, ChatResponse& r) {
+        r.text = "from the fallback";
+        if (req.model.spec == opts.model.spec) r.error = "HTTP 400: This model's maximum context length is 32768 tokens.";
+    };
+    Agent stuck(opts);
+    CHECK(stuck.runTurn("question").empty());
+    for (int i = 0; i < 6; ++i) CHECK(stuck.runTurn("question " + std::to_string(i)).empty());
+    CHECK_EQ(stuck.messages().back().content, "from the fallback");
+    rmRf(home);
+    return "";
+}
+
+TEST(agent_Summaries_Leave_Room_For_Models_That_Always_Think) {
+    for (bool everEnough : {true, false}) {
+        CacheScript script;
+        script.reply = [&](size_t, const ChatRequest& req, ChatResponse& r) {
+            r.text = req.stream ? "answer" : "SUMMARY";
+            if (!req.stream && (req.maxTokens <= 2048 || !everEnough))
+                r.error = "provider output limit reached; increase model max_tokens (no tools executed)";
+        };
+        AgentOpts opts;
+        opts.model = resolveModel(defaultConfig(), "glm").value;
+        opts.request = std::ref(script);
+        Agent agent(opts);
+        for (int i = 0; i < 7; ++i) CHECK(agent.runTurn("question " + std::to_string(i) + std::string(20000, 'x')).empty());
+        const size_t before = script.seen.size();
+        CHECK_EQ(agent.compactNow(), "");
+        CHECK_EQ(script.seen.size(), before + 2);
+        const ChatRequest& last = script.seen.back();
+        CHECK(last.maxTokens > 2048 && estTokens(last.messages[0].content) + last.maxTokens <= last.model.context);
+        CHECK(agent.messages()[0].content.find(everEnough ? "SUMMARY" : "native digest") != std::string::npos);
+        CHECK(agent.runTurn("go on").empty());
+    }
+    return "";
+}
+
 TEST(agent_Compaction_Shortens_The_Tail_On_A_Small_Window) {
     CacheScript script;
     script.reply = [&](size_t, const ChatRequest&, ChatResponse& r) { r.text = "answer"; };
