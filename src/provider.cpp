@@ -727,7 +727,7 @@ Result<CodexAuth> codexAuth() {
     return Result<CodexAuth>::Err("no valid Codex login: run `codex login` (or `codex` once to refresh it)");
 }
 
-std::vector<std::string> sseSplit(std::string_view chunk, std::string& carry) {
+std::vector<std::string> sseSplit(std::string_view chunk, std::string& carry, SseCursor* cursor) {
     const size_t prior = carry.size();
     carry.append(chunk);
     std::vector<std::string> out;
@@ -751,6 +751,10 @@ std::vector<std::string> sseSplit(std::string_view chunk, std::string& carry) {
                 if (!line.empty() && line.front() == ' ') line.remove_prefix(1);
                 data.append(line);
                 data += '\n';
+            } else if (cursor && startsWith(line, "id:")) {
+                cursor->lastId = trim(line.substr(3));
+            } else if (cursor && startsWith(line, "retry:")) {
+                cursor->retryMs = std::max(0L, atol(trim(line.substr(6)).c_str()));
             }
             lineStart = lineEnd + 1;
         }
@@ -1161,6 +1165,7 @@ int readHttpStatus(const std::string& headers) {
 
 HttpReply httpCall(const HttpCall& call) {
     HttpReply reply;
+    reply.unsent = true;
     auto fail = [&](std::string why) { reply.error = std::move(why); return std::move(reply); };
     if (call.cancel && call.cancel->load()) { reply.cancelled = true; return fail("cancelled"); }
     // A URL parameter or header may be a credential, and argv is readable
@@ -1212,18 +1217,28 @@ HttpReply httpCall(const HttpCall& call) {
     cs.providerCurl = true;
     cs.providerTmp = stage;
     o.childSetup = [cs]() { childEnterSandbox(cs); };
+    const int64_t begun = nowMs();
     SpawnResult r = spawn(o);
+    // curl's codes for failures up to the TLS handshake, and 127 for no curl.
+    // 28 is any timeout: the one for connecting comes before the whole time is
+    // up. 56 is any broken connection, a proxy that refuses to make one included.
+    static constexpr int kNotSent[] = {1, 3, 5, 6, 7, 35, 58, 59, 60, 77, 97, 127};
+    reply.unsent = std::find(std::begin(kNotSent), std::end(kNotSent), r.exitCode) != std::end(kNotSent) ||
+                   (r.exitCode == 28 && nowMs() - begun < call.timeoutMs - 500) ||
+                   (r.exitCode == 56 && r.err.find("CONNECT") != std::string::npos);
     if (auto headers = readFileBounded(headerPath, 1 << 20); headers.ok) reply.headers = std::move(headers.value);
-    reply.status = readHttpStatus(reply.headers);
+    reply.status = reply.unsent ? 0 : readHttpStatus(reply.headers);  // the proxy's, else
     reply.body = std::move(r.out);
     reply.cancelled = r.cancelled;
     reply.timedOut = r.timedOut || r.exitCode == 28;
     reply.tooLarge = r.truncated;
     if (r.cancelled) return fail("cancelled");
     if (r.truncated) return fail("response exceeds " + std::to_string(call.limit >> 20) + " MiB");
-    if (reply.timedOut) return fail("timed out");
+    if (reply.timedOut)
+        return fail(reply.unsent ? "timed out: no connection in " + std::to_string(call.connectTimeoutSec) + " s" : "timed out");
     if (!r.stopped && (!r.ok || r.exitCode != 0)) {
         std::string why = trim(r.err).substr(0, 500);
+        if (why.empty()) why = r.error;
         return fail(why.empty() ? "curl failed (exit " + std::to_string(r.exitCode) + ")" : why);
     }
     return reply;
@@ -1489,7 +1504,7 @@ Result<ChatResponse> chatRequestOnce(const ChatRequest& req, const ChatCallbacks
         const int http = r.status;
         long retryAfter = retryAfterMs(r.headers);
         std::string failMsg;
-        if (timedOut) failMsg = "provider request timed out";
+        if (timedOut) failMsg = "provider request " + r.error;
         else if (transportFailed) failMsg = r.error;
         else if (http != 0 && (http < 200 || http >= 300)) {
             failMsg = "HTTP " + std::to_string(http);

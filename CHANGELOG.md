@@ -54,7 +54,7 @@ provider entries, and less time spent between model and tool.
 - Give summaries of models that always think a second try with more room, then
   use the native digest, instead of giving up with "compaction failed".
 - Show the first error of a broken stream, not the last, and which field of a
-  request a server objects to.
+  request a server objects to. Say so when no connection came about in time.
 - Keep every digit of whole numbers beyond 2^53, such as ids of posts and chats.
 - Mask keys that a provider repeats in its errors, which end up in session files,
   and refuse credentials in `body`, where other processes could read them.

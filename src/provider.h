@@ -164,9 +164,14 @@ long contextLimitFromError(const std::string& err);
 std::string repairToolArgs(const std::string& raw, std::string* why = nullptr);
 
 // Incremental SSE event splitter: joins multiline data at blank-line boundaries.
-// Lines not starting with "data:" are ignored (event:/comments/id:).
+// Lines not starting with "data:" are ignored (event:/comments).
 // Returns payloads; "[DONE]" arrives as a payload and means end-of-stream.
-std::vector<std::string> sseSplit(std::string_view chunk, std::string& carry);
+// `cursor` gets what the stream says about asking for the rest of it.
+struct SseCursor {
+    std::string lastId;   // of the newest event that has an id
+    long retryMs = 1000;  // how long to wait before that
+};
+std::vector<std::string> sseSplit(std::string_view chunk, std::string& carry, SseCursor* cursor = nullptr);
 
 // Streaming accumulators (pure, unit-tested). Feed parsed data payloads.
 struct OpenAiStreamAcc : Usage {
@@ -260,6 +265,7 @@ struct HttpReply {
     std::string headers, body;  // raw header blocks, and the body
     std::string error;          // why there is no complete answer ("" = there is one)
     bool cancelled = false, timedOut = false, tooLarge = false;
+    bool unsent = false;        // the request never left: no such host, no connection, no TLS
 };
 HttpReply httpCall(const HttpCall& call);
 std::string httpHeader(const std::string& headers, const std::string& name);  // "" = absent

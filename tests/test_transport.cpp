@@ -457,6 +457,50 @@ TEST(transport_Anthropic_Base_Works_With_And_Without_Version) {
     return "";
 }
 
+TEST(transport_Http_Knows_Whether_A_Request_Left) {
+    std::string dir = makeTempDir("pocket-http-unsent");
+    HomeGuard hg(dir);
+    LocalServer server({"", "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"});
+    HttpCall call;
+    call.url = "http://127.0.0.1:1/v1";
+    call.body = "{}";
+    call.timeoutMs = 5000;
+    HttpReply r = httpCall(call);
+    CHECK(r.unsent && !r.error.empty());
+    call.url = server.url;  // takes the request and hangs up
+    r = httpCall(call);
+    CHECK(!r.unsent && !r.error.empty());
+    // A proxy that refuses to connect has a status of its own.
+    EnvGuard proxy("https_proxy", server.url.c_str()), direct("no_proxy", "");
+    call.url = "https://pocket.invalid/v1";
+    r = httpCall(call);
+    CHECK(r.unsent && r.error.find("403") != std::string::npos);
+    CHECK_EQ(r.status, 0);
+    server.join();
+    CHECK(startsWith(server.requests.at(1), "CONNECT pocket.invalid:443"));
+    // A host that does not react: a listener whose queue is full.
+    const int hole = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(addr);
+    CHECK(bind(hole, (sockaddr*)&addr, len) == 0 && listen(hole, 0) == 0 && getsockname(hole, (sockaddr*)&addr, &len) == 0);
+    int waiting[4];
+    for (int& fd : waiting) {
+        fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        (void)connect(fd, (sockaddr*)&addr, len);
+    }
+    call.url = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port)) + "/v1";
+    call.connectTimeoutSec = 1;
+    r = httpCall(call);
+    CHECK(r.unsent && r.timedOut);
+    CHECK_EQ(r.error, std::string("timed out: no connection in 1 s"));
+    for (int fd : waiting) close(fd);
+    close(hole);
+    rmRf(dir);
+    return "";
+}
+
 TEST(transport_Http_Cancellation_Stops_Active_Judge_Request) {
     std::string dir = makeTempDir("pocket-http-cancel");
     HomeGuard hg(dir);

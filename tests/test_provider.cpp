@@ -111,6 +111,12 @@ TEST(provider_Sse_Split) {
     p = sseSplit("2}\r\n\r\n", carry);
     CHECK_EQ(p.size(), (size_t)1);
     CHECK_EQ(p[0], std::string("{\"b\":2}"));
+    // Where a broken stream can be taken up again.
+    SseCursor cursor;
+    p = sseSplit("id: 7\nretry: 250\ndata:\n\nid:a b\r\ndata: 1\r\n\r\nid: 9\ndata: 2", carry, &cursor);
+    CHECK_EQ(p.size(), (size_t)2);
+    CHECK_EQ(cursor.lastId, std::string("a b"));  // event 9 is not complete
+    CHECK_EQ(cursor.retryMs, 250L);
     return "";
 }
 
