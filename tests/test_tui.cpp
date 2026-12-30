@@ -884,6 +884,63 @@ TEST(tui_Approval_Shows_Every_Character) {
     return "";
 }
 
+TEST(tui_Transcript_Survives_The_Input_Box) {
+    TuiFixture t(80, 24, false, false, true);
+    Screen screen(24, 80);
+    auto lost = [&](std::initializer_list<const char*> lines) -> std::string {
+        screen.feed(t.output);
+        const std::string text = screen.text();
+        for (const char* line : lines) if (text.find(line) == std::string::npos) return std::string(line) + " vanished from\n" + text;
+        return "";
+    };
+    CHECK(t.ready());
+    for (const char* message : {"message one", "message two", "message three"}) {
+        CHECK(t.send(std::string(message) + "\r"));
+        CHECK(t.waitFor("REPLY:\"" + std::string(message) + "\""));
+        CHECK(t.waitFor("done in"));
+        CHECK(!t.waitFor("never", 60));
+        t.output.erase(0, screen.fed), screen.fed = 0;
+        const std::string echo = "> " + std::string(message), reply = "REPLY:\"" + std::string(message) + "\"";
+        CHECK_EQ(lost({"pocket ", echo.c_str(), reply.c_str(), "done in"}), "");
+        t.output.clear(), screen.fed = 0;
+    }
+    // A long draft covers the end of the answer only while it is there.
+    CHECK(t.send("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9"));
+    CHECK(t.waitFor("l9"));
+    CHECK(!t.waitFor("never", 60));
+    CHECK_EQ(lost({"> message one", "> message two", "> message three", "REPLY:\"message three\"", "done in", "... l9"}), "");
+    // Nor does a smaller window during a turn eat anything.
+    CHECK(t.send("\003first\r"));
+    CHECK(t.waitFor("FIRST_RUNNING"));
+    CHECK(!t.waitFor("never", 60));
+    screen.feed(t.output);
+    winsize small{};
+    small.ws_col = 80;
+    small.ws_row = 15;
+    CHECK(ioctl(t.master, TIOCSWINSZ, &small) == 0);
+    screen.resize(15, 80);
+    CHECK(kill(t.child, SIGWINCH) == 0);
+    CHECK(!t.waitFor("never", 200));
+    t.finishFirst();
+    CHECK(t.waitFor("REPLY:\"first\""));
+    CHECK(!t.waitFor("never", 200));
+    CHECK_EQ(lost({"> message three", "REPLY:\"message three\"", "> first", "FIRST_RUNNING", "REPLY:\"first\""}), "");
+    CHECK(t.quit());
+    return "";
+}
+
+TEST(tui_A_Fence_In_The_Reasoning_Ends_With_It) {
+    for (bool lineMode : {false, true}) {
+        TuiFixture t(80, 24, lineMode);
+        CHECK(t.ready());
+        CHECK(t.send("open fence\r"));
+        CHECK(t.waitFor("int x;"));
+        CHECK(t.waitFor("plain bold"));  // rendered, not quoted as code
+        CHECK(t.quit());
+    }
+    return "";
+}
+
 TEST(tui_Queued_Picker_Owns_Its_Typeahead) {
     TuiFixture t;
     CHECK(t.ready());

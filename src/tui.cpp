@@ -83,8 +83,14 @@ struct TermGuard {
 };
 
 TermGuard* g_term = nullptr;
+// Undo region and paste mode, and leave the cursor below everything: resetting
+// the region alone sends it to the top. Literals only: no allocation in a handler.
+void releaseScreen() {
+    const char reset[] = "\033[r\033[999;1H\n\033[?2004l";
+    if (write(STDOUT_FILENO, reset, sizeof(reset) - 1) < 0) return;
+}
 void onFatalSignal(int sig) {
-    writeAll(STDOUT_FILENO, "\033[r\033[?2004l");  // undo region + paste mode
+    releaseScreen();
     if (g_term) g_term->leave();
     // Closing the terminal (SIGHUP) must not orphan tool processes or a
     // local model nobody else uses.
@@ -97,7 +103,7 @@ volatile sig_atomic_t g_winch = 0;
 void onWinch(int) { g_winch = 1; }
 volatile sig_atomic_t g_tstp = 0;  // suspend/resume: BottomBar must re-sync
 void onTstp(int) {
-    writeAll(STDOUT_FILENO, "\033[r\033[?2004l");
+    releaseScreen();
     if (g_term) g_term->leave();
     // SIGTSTP is blocked inside its handler. Re-raising it and reinstalling
     // this handler before returning recurses instead of suspending.
@@ -122,7 +128,7 @@ void onLineInterrupt(int sig) {
 }
 
 struct SignalGuard {
-    static constexpr int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGPIPE, SIGWINCH, SIGTSTP};
+    static constexpr int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE, SIGWINCH, SIGTSTP};
     struct sigaction previous[std::size(signals)] {};
     SignalGuard() {
         for (size_t i = 0; i < std::size(signals); ++i) {
@@ -300,11 +306,7 @@ struct Editor {
         return layoutTuiInput(lines, row, col, prompt, (size_t)termWidth());
     }
 
-    void redraw() {
-        auto view = layout();
-        size_t height = (size_t)std::max(1, termRows() - 1);
-        size_t start = view.cursorRow >= height ? view.cursorRow - height + 1 : 0;
-        size_t count = std::min(height, view.rows.size() - start);
+    std::string erase() {  // the unpinned draft; the cursor stays where it began
         std::string out = "\r";
         if (lastCursorRow) out += "\033[" + std::to_string(lastCursorRow) + "A";
         for (int i = 0; i < lastRows; ++i) {
@@ -312,6 +314,17 @@ struct Editor {
             if (i + 1 < lastRows) out += "\033[B\r";
         }
         if (lastRows > 1) out += "\033[" + std::to_string(lastRows - 1) + "A";
+        lastRows = 1;
+        lastCursorRow = 0;
+        return out;
+    }
+
+    void redraw() {
+        auto view = layout();
+        size_t height = (size_t)std::max(1, termRows() - 1);
+        size_t start = view.cursorRow >= height ? view.cursorRow - height + 1 : 0;
+        size_t count = std::min(height, view.rows.size() - start);
+        std::string out = erase();
         for (size_t i = 0; i < count; ++i) {
             if (i) out += "\r\n";
             out += view.rows[start + i] + "\033[K";
@@ -1065,6 +1078,7 @@ struct StreamRenderer {
     bool fence = false;
     int partRows = 0;  // physical rows of the live tail on screen
     int viewportRows = 0;  // actual transcript region; 0 = unpinned fallback
+    bool whole = false;  // the draft sits right below: print finished lines only
     void clearPart() {
         if (partRows <= 0) return;
         std::string out = "\r\033[K";
@@ -1079,22 +1093,20 @@ struct StreamRenderer {
     void showPart() {
         // ponytail: re-render the whole tail per token; O(line^2) worst case,
         // lines are short and it converges when the line completes.
+        if (whole) return;
         bool f = fence;  // display-only: completed lines mutate the real state
         std::string vis = renderLine(carry, f);
         writeAll(STDOUT_FILENO, shade(vis));
-        int W = termWidth();
-        int r = (int)((visibleWidth(vis) + (size_t)W - 1) / (size_t)W);
-        partRows = r < 1 ? 1 : r;
+        partRows = wrappedRows(vis, termWidth());
     }
     // think=true streams a thinking chunk (dim); think=false streams answer
     // text. Spans never interleave inside one request: thinking always
     // precedes the answer, so a text chunk commits any open thinking tail.
     void feed(std::string_view tok, bool think = false) {
-        if (think && !dim && !carry.empty()) endLine();  // defensive: fresh span
-        if (dim && !think) {
-            dim = false;
+        if (think != dim) {  // commit the tail of the span that ends
             endLine();
-        }  // thinking span ends: commit its tail
+            fence = false;   // and what it quoted: a fence may be left open
+        }
         dim = think;
         clearPart();
         carry.append(tok.data(), tok.size());
@@ -1102,12 +1114,12 @@ struct StreamRenderer {
         // a long line scrolls offscreen and clearPart erases older messages.
         int maxRows = std::max(1, termRows() - 8);
         if (viewportRows > 0) maxRows = std::min(maxRows, viewportRows);
-        size_t maxCells = (size_t)maxRows * (size_t)termWidth();
+        const int width = termWidth();
         while (carry.find('\n') == std::string::npos &&
-               (carry.size() > 8192 || visibleWidth(carry) > maxCells)) {
-            size_t cut = cutBytes(carry, std::min((size_t)8192, maxCells)).size();
+               (carry.size() > 8192 || wrappedRows(carry, width) > maxRows)) {
+            size_t cut = cutBytes(carry, std::min((size_t)8192, (size_t)maxRows * (size_t)width)).size();
             if (!cut) cut = stepFwd(carry, 0);
-            while (cut > 1 && visibleWidth(carry.substr(0, cut)) > maxCells) {
+            while (cut > 1 && wrappedRows(carry.substr(0, cut), width) > maxRows) {
                 size_t smaller = cutBytes(carry, cut / 2).size();
                 if (!smaller) break;
                 cut = smaller;
@@ -1126,10 +1138,12 @@ struct StreamRenderer {
         if (!carry.empty()) showPart();
     }
     // Commit the live tail before out-of-band writes (events, approval).
-    void endLine() {
+    // newline = false: the cursor is elsewhere, and a new line follows anyway.
+    void endLine(bool newline = true) {
         if (carry.empty()) return;
-        (void)renderLine(carry, fence);  // keep fence state honest
-        writeAll(STDOUT_FILENO, "\n");
+        const std::string vis = shade(renderLine(carry, fence));  // keeps fence state honest too
+        if (whole) writeAll(STDOUT_FILENO, vis);
+        if (newline) writeAll(STDOUT_FILENO, "\n");
         carry.clear();
         partRows = 0;
     }
@@ -1208,20 +1222,25 @@ std::string kpiText(TuiOpts& opts, Agent& agent, int) {
 
 std::string shortPrompt() { return std::string(col(C_BOLD)) + "> " + col(C_RESET); }
 
+int g_region = 0;  // rows of the transcript above the bar, 0 without one
+
 // Persistent bottom area: input box above a KPI line, transcript scrolling
 // in rows 1..region via DECSTBM. Stream output only appends or rewrites its
 // own tail with relative moves, so a stale region mid-turn is harmless: the
-// next draw() re-syncs. Degrades to legacy inline I/O on small/dumb terms.
+// next draw() re-syncs. Whatever the bar is about to cover scrolls up first.
+// Degrades to legacy inline I/O on small/dumb terms.
 struct BottomBar {
     Editor* ed = nullptr;
     std::function<std::string(int)> kpi;  // kpi(cols)
     std::function<std::string()> activity;
     bool active = false;
+    // region 0: not set up; the cursor is right below the last transcript row.
     int rows = 0, cols = 0, region = 0, inputTop = 0;
     int cursorRow = 1, cursorCol = 1;
-    bool firstDraw = true, inTranscript = false;
+    bool inTranscript = false;
     int footerH = 1;
-    int fixedInputH = 0, fixedFooterH = 0;
+    int fixedInputH = 0, fixedFooterH = 0;  // set while a turn runs
+    static constexpr int kTurnInputRows = 3;
 
     bool canPin(int height) const {
         const char* t = getenv("TERM");
@@ -1236,6 +1255,7 @@ struct BottomBar {
         if (!active) return;
         writeAll(STDOUT_FILENO, "\033[r" + gotoRc(rows, 1) + "\033[K");
         active = false;
+        region = g_region = 0;
     }
     void toTranscript() {
         if (!active || inTranscript) return;
@@ -1277,9 +1297,16 @@ struct BottomBar {
         if (g_tstp) {  // resumed from suspend: region was reset, re-sync all
             g_tstp = 0;
             region = 0;
-            firstDraw = true;
         }
         int r = termRows(), c = termWidth();
+        // A window edge being dragged: rows drawn for a size it has left behind
+        // would land on the transcript. tmux tells the size every 250 ms only.
+        for (int i = 0; active && (r != rows || c != cols) && i < 20; ++i) {
+            const int oldR = r, oldC = c;
+            usleep(getenv("TMUX") ? 300000 : 40000);
+            r = termRows(), c = termWidth();
+            if (r == oldR && c == oldC) break;
+        }
         if (!canPin(r)) {
             if (active) {
                 teardown();
@@ -1294,14 +1321,20 @@ struct BottomBar {
         }
         if (!active) {
             active = true;
-            region = inputTop = 0;
-            firstDraw = true;
+            region = 0;
         }
         ed->pinned = true;
+        std::string out;
         if (r != rows || c != cols) {
+            // The terminal moved the old bar together with the cursor in it.
+            // Erase it from there: rows counted from the top mean nothing now.
+            if (region) {
+                const int up = cursorRow - region - 1;
+                out = "\0337\033[r\0338" + (inTranscript ? "\r\n" : up > 0 ? "\r\033[" + std::to_string(up) + "A" : "\r") + "\033[J";
+            }
+            region = 0;
             rows = r;
             cols = c;
-            firstDraw = true;
         }
         // Built once: statusRows() wraps the whole footer, and this draw used
         // to build it again inside drawKpi on every keystroke and redraw.
@@ -1315,14 +1348,17 @@ struct BottomBar {
         start = view.cursorRow >= visibleH ? view.cursorRow - visibleH + 1 : 0;
         int newTop = std::max(2, rows - footerH - inputH + 1);
         int newRegion = newTop - 1;
-        int clearFrom = firstDraw || !inputTop ? newTop : std::min(inputTop, newTop);
-        std::string out;
-        for (int rr = clearFrom; rr <= rows; ++rr) out += gotoRc(rr) + "\033[K";
-        if (newRegion != region || firstDraw) {
-            out += "\033[1;" + std::to_string(newRegion) + "r";
-            region = newRegion;
+        // Between turns stay off the rows the larger bar of a turn takes, or
+        // the transcript would get a hole of that size with every message.
+        if (!fixedInputH && rows >= 20) {
+            const int footer = std::min((int)status.size() + 1, rows / 2);
+            newRegion = std::max(1, std::min(newRegion, rows - footer - std::min(kTurnInputRows, rows - footer - 4)));
         }
-        firstDraw = false;
+        const int covered = region ? region - newRegion : rows - newRegion - 1;
+        if (covered > 0) out += (region ? gotoRc(region) : "") + std::string((size_t)covered, '\n');
+        for (int rr = region ? std::min({inputTop, newTop, newRegion + 1}) : newRegion + 1; rr <= rows; ++rr) out += gotoRc(rr) + "\033[K";
+        if (newRegion != region) out += "\033[1;" + std::to_string(newRegion) + "r";
+        region = g_region = newRegion;
         inputTop = newTop;
         for (int i = 0; i < inputH && start + (size_t)i < view.rows.size(); ++i)
             out += gotoRc(inputTop + i) + view.rows[start + (size_t)i];
@@ -1389,7 +1425,7 @@ std::string artRow(int row, int gbTop) {
 void printBanner(TuiOpts& opts) {
     const SandboxCaps& caps = sandboxCaps();
     int cols = termWidth();
-    auto fit = [&](const std::string& plain) { return cutBytes(sanitizeTerminal(plain), (size_t)std::max(0, cols - kArtW - 3)); };
+    auto fit = [&](const std::string& plain) { return cutBytes(sanitizeTerminal(plain), (size_t)std::max(0, cols - kArtW - 4)); };
     std::string roles;
     for (const char* r : {"fast", "fallback", "review"})
         if (opts.cfg && opts.cfg->roles.count(r)) roles += std::string(roles.empty() ? "" : " · ") + r + " " + shortModel(opts.cfg->roles.at(r));
@@ -1670,7 +1706,7 @@ int runTurnInteractive(TuiOpts& opts, Agent& agent, const std::string& input, Sh
         std::string hint = approvalPending ? "approval: y/N" : queue.picker ? "picker waiting · Esc pause" : "Enter queue · Esc pause";
         return busyLine(nowMs(), turnStart, queue.messages.size(), interrupted || cancel.load(), hint, activity, lastEvent);
     };
-    bar->fixedInputH = 3;
+    bar->fixedInputH = BottomBar::kTurnInputRows;
     bar->fixedFooterH = (int)bar->statusRows().size();
     bar->draw();
     bar->toTranscript();
@@ -1682,8 +1718,7 @@ int runTurnInteractive(TuiOpts& opts, Agent& agent, const std::string& input, Sh
     };
     auto draw = [&] {
         if (geometryChanged()) {
-            if (bar->active) writeAll(STDOUT_FILENO, "\0338");
-            rend.endLine();
+            rend.endLine(!bar->active);
             bar->draw();
             bar->toTranscript();
             if (bar->active) writeAll(STDOUT_FILENO, "\0337");
@@ -1693,16 +1728,15 @@ int runTurnInteractive(TuiOpts& opts, Agent& agent, const std::string& input, Sh
     auto output = [&](const std::function<void()>& emit) {
         if (geometryChanged()) draw();
         rend.viewportRows = bar->active ? std::max(1, bar->region) : 0;
+        rend.whole = !bar->active;
         if (bar->active) {
             writeAll(STDOUT_FILENO, "\0338");
             emit();
             writeAll(STDOUT_FILENO, "\0337");
+            bar->inTranscript = true;
         } else {
-            writeAll(STDOUT_FILENO, "\r\033[K");
+            writeAll(STDOUT_FILENO, ed.erase());
             emit();
-            rend.endLine();
-            ed.lastRows = 1;
-            ed.lastCursorRow = 0;
         }
     };
     auto interrupt = [&] {
@@ -2038,7 +2072,7 @@ PickResult pickRaw(const std::string& title, const std::vector<std::string>& lab
     std::string filter = initial, lastFilter = initial + "\n";  // force first refilter
     size_t sel = 0, start = 0;
     int lastRows = 0;
-    const int maxRows = std::max(1, std::min(10, termRows() - 8));
+    const int maxRows = std::clamp((g_region ? g_region : termRows() - 5) - 3, 1, 10);
     std::vector<size_t> vis;
     std::string esc;
     bool inEsc = false, paste = false;
