@@ -49,15 +49,21 @@ SpawnResult run(std::vector<std::string> argv, long timeoutMs, size_t limit = 8 
     return spawn(o);
 }
 
-Result<std::string> fetch(const std::string& url, long timeoutSec = 20) {
+// An error page is still a page: `status` tells the caller which one it got.
+Result<std::string> fetch(const std::string& url, long timeoutSec = 20, int* status = nullptr) {
     if (!startsWith(url, "http://") && !startsWith(url, "https://"))
         return Result<std::string>::Err("URL must be http(s)");
     SpawnResult r = run({"curl", "--disable", "-sSL", "--compressed", "-A", kUA, "--max-time",
                          std::to_string(timeoutSec), "--max-filesize", "8000000", "--proto",
-                         "=http,https", url},
+                         "=http,https", "-w", "\n%{http_code}", url},
                         (timeoutSec + 2) * 1000);
     if (!r.ok || r.exitCode != 0)
         return Result<std::string>::Err("fetch failed: " + trim(r.err.substr(0, 300)));
+    const size_t end = r.out.rfind('\n');
+    if (!r.truncated && end != std::string::npos) {
+        if (status) *status = atoi(r.out.c_str() + end + 1);
+        r.out.resize(end);
+    }
     return Result<std::string>::Ok(std::move(r.out));
 }
 
@@ -157,21 +163,27 @@ std::string urlDecode(std::string_view s) {
 }
 
 std::string htmlToText(std::string_view html, std::vector<std::string>* links) {
-    static const std::set<std::string> skip = {"script", "style", "noscript", "svg", "template", "iframe", "head"};
+    static const std::set<std::string> skip = {"script", "style", "noscript", "svg", "template", "iframe"};
     static const std::set<std::string> block = {"p", "div", "br", "tr", "section", "article", "header", "footer",
                                                 "ul", "ol", "table", "blockquote", "pre", "main", "nav", "form",
                                                 "hr", "dd", "dt", "figure", "figcaption", "aside"};
     std::string out, title;
     std::string skipping;  // tag whose content is dropped
     std::string href;
-    bool inTitle = false;
+    bool inTitle = false, pre = false;
     size_t linkStart = 0;
+    constexpr char kSpace = 1, kTab = 2;  // stand for blanks inside <pre>, which carry meaning
+    auto opensTag = [&](size_t i) {
+        const char c = i + 1 < html.size() ? html[i + 1] : 0;
+        return html[i] == '<' && (isalpha((unsigned char)c) || c == '/' || c == '!' || c == '?');
+    };
     for (size_t i = 0; i < html.size();) {
-        if (html[i] != '<') {
-            size_t e = html.find('<', i);
-            std::string_view t = html.substr(i, e == std::string_view::npos ? std::string_view::npos : e - i);
-            if (inTitle) title += decodeEntities(t);
-            else if (skipping.empty()) out += decodeEntities(t);
+        if (!opensTag(i)) {
+            size_t e = html.find('<', i + 1);
+            std::string t = decodeEntities(html.substr(i, e == std::string_view::npos ? e : e - i));
+            if (pre) std::replace(t.begin(), t.end(), ' ', kSpace), std::replace(t.begin(), t.end(), '\t', kTab);
+            if (inTitle) title += t;
+            else if (skipping.empty()) out += t;
             i = e == std::string_view::npos ? html.size() : e;
             continue;
         }
@@ -180,7 +192,14 @@ std::string htmlToText(std::string_view html, std::vector<std::string>* links) {
             i = e == std::string_view::npos ? html.size() : e + 3;
             continue;
         }
-        size_t e = html.find('>', i);
+        size_t e = i + 1;  // a '>' inside a quoted attribute does not end the tag
+        for (char quote = 0, last = 0; e < html.size() && (quote || html[e] != '>'); ++e) {
+            const char c = html[e];
+            if (quote) quote = c == quote ? 0 : quote;
+            else if ((c == '"' || c == '\'') && last == '=') quote = c;
+            if (!isspace((unsigned char)c)) last = c;
+        }
+        if (e == html.size()) e = html.find('>', i);  // the quote never closes
         if (e == std::string_view::npos) break;
         std::string_view tag = html.substr(i + 1, e - i - 1);
         i = e + 1;
@@ -188,12 +207,20 @@ std::string htmlToText(std::string_view html, std::vector<std::string>* links) {
         std::string name;
         for (size_t k = close; k < tag.size() && (isalnum((unsigned char)tag[k])); ++k)
             name += (char)tolower((unsigned char)tag[k]);
-        if (name == "title") { inTitle = !close; continue; }
         if (!skipping.empty()) {
             if (close && name == skipping) skipping.clear();
             continue;
         }
-        if (!close && skip.count(name) && (tag.empty() || tag.back() != '/')) { skipping = name; continue; }
+        if (name == "title") { inTitle = !close; continue; }
+        if (!close && skip.count(name) && tag.back() != '/') {
+            skipping = name;
+            // Code is full of '<': nothing but its own end tag closes it.
+            if (name == "script" || name == "style")
+                while (i < html.size() && toLower(html.substr(i, name.size() + 2)) != "</" + name)
+                    i = std::min(html.find('<', i + 1), html.size());
+            continue;
+        }
+        if (name == "pre") pre = !close;
         if (name.size() == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6')
             out += close ? "\n" : "\n\n" + std::string((size_t)(name[1] - '0'), '#') + " ";
         else if (name == "li") out += close ? "" : "\n- ";
@@ -215,11 +242,12 @@ std::string htmlToText(std::string_view html, std::vector<std::string>* links) {
     for (std::string line : splitLines(out)) {
         std::string l;
         bool sp = false;
-        for (char c : line) {
-            if (c == ' ' || c == '\t' || c == '\r' || (unsigned char)c == 0xa0) { sp = !l.empty(); continue; }
+        for (size_t k = 0; k < line.size(); ++k) {
+            const bool nbsp = line.compare(k, 2, "\xc2\xa0") == 0;  // the second byte alone is part of a letter
+            if (nbsp || line[k] == ' ' || line[k] == '\t' || line[k] == '\r') { sp = !l.empty(); k += nbsp; continue; }
             if (sp) l += ' ';
             sp = false;
-            l += c;
+            l += line[k] == kSpace ? ' ' : line[k] == kTab ? '\t' : line[k];
         }
         if (l.empty()) { if (++blank == 1 && !clean.empty()) clean += "\n"; continue; }
         blank = 0;
@@ -293,7 +321,10 @@ std::vector<std::string> slopScan(const std::string& path, const std::string& co
     std::vector<std::string> out;
     std::string lp = toLower(path);
     bool prose = endsWith(lp, ".md") || endsWith(lp, ".txt") || endsWith(lp, ".html") || endsWith(lp, ".rst");
-    if (endsWith(lp, ".json") && !content.empty()) {
+    const std::string file = lp.substr(lp.rfind('/') + 1);
+    const bool comments = startsWith(file, "tsconfig") || startsWith(file, "jsconfig") || file == "devcontainer.json" ||
+                          ("/" + lp).find("/.vscode/") != std::string::npos;  // JSON in which comments are legal
+    if (endsWith(lp, ".json") && !comments && !content.empty()) {
         auto v = json::parse(content);
         if (!v.ok) out.push_back("invalid JSON: " + v.error);
     }
@@ -306,11 +337,14 @@ std::vector<std::string> slopScan(const std::string& path, const std::string& co
                                    "in today's fast-paced", "unlock the power", "elevate your",
                                    "seamlessly integrat", "game-changer", "cutting-edge solution"};
     int ln = 0;
+    bool conflict = false;  // on its own, "=======" underlines a heading
     for (const std::string& raw : splitLines(content)) {
         ++ln;
         if (out.size() >= 20) break;
-        if (startsWith(raw, "<<<<<<< ") || startsWith(raw, ">>>>>>> ") || raw == "=======")
+        const bool opens = startsWith(raw, "<<<<<<< "), closes = startsWith(raw, ">>>>>>> ");
+        if (opens || closes || (conflict && raw == "======="))
             out.push_back("line " + std::to_string(ln) + ": merge conflict marker");
+        conflict = opens || (conflict && !closes);
         std::string l = toLower(raw);
         for (const char* p : kCode)
             if (l.find(p) != std::string::npos) {
@@ -441,20 +475,24 @@ bool pngSize(std::string_view data, unsigned& width, unsigned& height) {
 
 int kitWeb(const std::vector<std::string>& a) {
     if (a.empty()) return fail("usage: kit web URL [--raw]");
-    auto body = fetch(a[0]);
+    int status = 0;
+    auto body = fetch(a[0], 20, &status);
     if (!body.ok) return fail(body.error);
+    const bool refused = status >= 400;
     bool raw = a.size() > 1 && a[1] == "--raw";
     std::string head = toLower(body.value.substr(0, 2048));
     if (raw || (head.find("<html") == std::string::npos && head.find("<!doctype") == std::string::npos)) {
         fwrite(body.value.data(), 1, std::min<size_t>(body.value.size(), 200000), stdout);
-        return 0;
+        if (body.value.size() > 200000) fprintf(stderr, "\npocket kit: that was the first 200000 of %zu bytes\n", body.value.size());
+    } else {
+        std::vector<std::string> links;
+        std::string text = htmlToText(body.value, &links);
+        if (text.size() > 120000) text = text.substr(0, 120000) + "\n[...truncated]\n";
+        printf("%s\nlinks:\n", text.c_str());
+        for (size_t i = 0; i < links.size() && i < 80; ++i) printf("[%zu] %s\n", i + 1, links[i].c_str());
+        if (links.size() > 80) printf("[... %zu more]\n", links.size() - 80);
     }
-    std::vector<std::string> links;
-    std::string text = htmlToText(body.value, &links);
-    if (text.size() > 120000) text = text.substr(0, 120000) + "\n[...truncated]\n";
-    printf("%s\nlinks:\n", text.c_str());
-    for (size_t i = 0; i < links.size() && i < 80; ++i) printf("[%zu] %s\n", i + 1, links[i].c_str());
-    return 0;
+    return refused ? fail("HTTP " + std::to_string(status) + ": this is the server's error page, not the content asked for") : 0;
 }
 
 struct Hit {
@@ -550,8 +588,11 @@ int kitShot(std::vector<std::string> a, bool dom) {
     SpawnResult r = run(args, 60000, 16 << 20);
     if (!r.ok || r.exitCode != 0 || r.truncated)
         return fail("chrome failed: " + (r.truncated ? std::string("output limit exceeded") : trim((r.err + r.error).substr(0, 400))));
-    if (dom) printf("%s", htmlToText(r.out).c_str());
-    else {
+    if (dom) {
+        const std::string text = htmlToText(r.out);
+        if (trim(text).empty()) return fail("the page has no text: it is blank, or nothing answered at that address");
+        printf("%s", text.c_str());
+    } else {
         auto png = readFileBounded(output, 128 << 20);
         unsigned actualWidth = 0, actualHeight = 0;
         if (!png.ok || !pngSize(png.value, actualWidth, actualHeight) || actualWidth != width || actualHeight != height)
@@ -732,6 +773,7 @@ std::vector<CodeFile> codeFiles(const std::string& root) {
     struct Close { Authority& auth; ~Close() { authorityClose(auth); } } close{auth.value};
     SpawnResult g = run({"git", "-C", auth.value.workspace, "ls-files", "-coz", "--exclude-standard", "--", "."}, 2000, 2 << 20);
     std::set<std::string> paths;
+    size_t unsearched = 0;  // project files in folders that usually hold generated code
     bool partial = g.truncated;
     if (g.ok && g.exitCode == 0) {
         for (size_t p = 0; p < g.out.size();) {
@@ -739,6 +781,9 @@ std::vector<CodeFile> codeFiles(const std::string& root) {
             if (end == std::string::npos) { partial = true; break; }
             std::string path = g.out.substr(p, end - p);
             if (!path.empty() && !skipCodePath(path)) paths.insert(std::move(path));
+            else
+                for (const char* folder : {"/build/", "/dist/", "/vendor/", "/target/"})
+                    if (("/" + path).find(folder) != std::string::npos) { ++unsearched; break; }
             p = end + 1;
             if (paths.size() >= 20000) { partial = true; break; }
         }
@@ -774,52 +819,159 @@ std::vector<CodeFile> codeFiles(const std::string& root) {
     if (partial || skipped)
         fprintf(stderr, "code coverage: %zu text files; %zu nonregular, unreadable, binary or credential files skipped%s\n",
                 out.size(), skipped, partial ? "; scan incomplete (bounds or access)" : "");
+    if (unsearched) fprintf(stderr, "not searched: %zu project files in build/, dist/, vendor/ or target/ folders\n", unsearched);
     return out;
 }
 
+// How the files of a language declare things. Text and data declare nothing.
+struct Syntax {
+    bool code = true;     // with keywords: "def f", "class C"
+    bool braces = false;  // and in the C manner: "int f(int x) {"
+    bool c = false, go = false;
+};
+
+Syntax syntaxOf(const CodeFile& f) {
+    static const std::set<std::string> prose = {"", ".md", ".markdown", ".mdx", ".rst", ".txt", ".adoc", ".tex", ".org", ".json", ".jsonl", ".yaml", ".yml",
+        ".toml", ".ini", ".cfg", ".conf", ".csv", ".tsv", ".lock", ".xml", ".svg", ".css", ".scss", ".less", ".log", ".patch", ".diff", ".po"};
+    static const std::set<std::string> c = {".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".ipp", ".inl", ".ino", ".m", ".mm", ".cu"};
+    static const std::set<std::string> braces = {".java", ".cs", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".dart", ".groovy", ".glsl",
+        ".sh", ".bash", ".zsh"};
+    const std::string ext = toLower(std::filesystem::path(f.path).extension().string());
+    const bool script = startsWith(f.text, "#!");
+    return {script || !prose.count(ext), script || c.count(ext) || braces.count(ext), c.count(ext) > 0, ext == ".go"};
+}
+
+bool nameChar(char c) { return isalnum((unsigned char)c) || c == '_' || c == '$'; }
+
+std::string nameAt(std::string_view s, const char* also = "") {  // a single ':' ends it, "::" does not
+    size_t n = 0;
+    while (n < s.size() && (nameChar(s[n]) || strchr(also, s[n]) || s.compare(n, 2, "::") == 0)) n += s[n] == ':' ? 2 : 1;
+    return std::string(s.substr(0, n));
+}
+
+std::string nameBefore(std::string_view s) {
+    size_t n = s.size();
+    while (n > 0 && (nameChar(s[n - 1]) || s[n - 1] == ':' || s[n - 1] == '~')) --n;
+    return std::string(s.substr(n));
+}
+
 // Declared name on a line, or "" (functions, classes, types, consts...).
-std::string declName(const std::string& line) {
-    static const char* kw[] = {"def ", "class ", "struct ", "enum ", "interface ", "type ", "fn ", "func ",
-                               "function ", "trait ", "impl ", "module ", "namespace ", "const ", "let ", "var ",
-                               "macro_rules! ", "#define ", "union "};
+std::string declName(const std::string& line, const Syntax& syntax) {
     std::string t = trim(line);
-    for (;;) {
-        bool removed = false;
-        for (const char* pre : {"export ", "pub ", "public ", "private ", "protected ", "static ", "async ",
-                               "default ", "abstract ", "final ", "inline ", "virtual ", "extern "})
-            if (startsWith(t, pre)) { t = trim(t.substr(strlen(pre))); removed = true; break; }
-        if (!removed) break;
+    if (!syntax.code || t.empty() || startsWith(t, "//") || startsWith(t, "* ") || startsWith(t, "/*")) return "";
+    const bool column0 = !isspace((unsigned char)line[0]);
+    for (const char* note : {" // ", "} # "})
+        if (size_t at = t.find(note); at != std::string::npos && std::count(t.begin(), t.begin() + (long)at, '"') % 2 == 0) t = trim(t.substr(0, at + 1));
+    if (t[0] == '#') t = "#" + trim(t.substr(1));
+    if (t[0] == '}')  // typedef struct { ... } Name;
+        return syntax.c && column0 && t.back() == ';' && nameAt(trim(t.substr(1))) + ";" == trim(t.substr(1)) ? nameAt(trim(t.substr(1))) : "";
+    auto drop = [&](const char* word) {
+        if (!startsWith(t, word)) return false;
+        t = trim(t.substr(strlen(word)));
+        return true;
+    };
+    // A modifier proves that a declaration follows. After some of them it may
+    // be a variable without any keyword: "static int hits = 0".
+    bool modified = false, variable = false, type = false;
+    for (bool more = true; more; modified |= more) {
+        more = false;
+        for (const char* word : {"export ", "declare ", "pub ", "public ", "private ", "protected ", "internal ", "async ", "default ", "abstract ", "inline ",
+                                 "virtual ", "extern ", "readonly ", "partial ", "sealed ", "unsafe ", "override ", "data ", "open ", "suspend "})
+            more |= drop(word);
+        for (const char* word : {"static ", "final ", "constexpr ", "constinit "}) if (drop(word)) more = variable = true;
+        if (drop("typedef ")) more = variable = type = true;
+        if (modified && drop("new ")) more = true;  // C#: "public new int Size()"
+        const char close = startsWith(t, "pub(") ? ')' : startsWith(t, "template") ? '>' : startsWith(t, "[[") ? ']' : 0;
+        if (size_t end = close ? t.find(std::string(1, close) + " ") : std::string::npos; end != std::string::npos) t = trim(t.substr(end + 1)), more = true;
     }
-    for (const char* k : kw)
-        if (startsWith(t, k)) {
-            std::string rest = trim(t.substr(strlen(k)));
-            if (startsWith(rest, "(")) {  // Go method receiver: func (r *T) Name(
-                size_t c = rest.find(')');
-                rest = c == std::string::npos ? "" : trim(rest.substr(c + 1));
-            }
-            std::string n;
-            for (char c : rest) {
-                if (isalnum((unsigned char)c) || c == '_' || c == ':' || c == '$') n += c;
-                else break;
-            }
-            return n;
+    if (size_t pointer = t.find("(*"); type && pointer != std::string::npos) return nameAt(t.substr(pointer + 2));  // typedef void (*Callback)(int)
+    if (startsWith(t, "impl<") && t.find("> ") != std::string::npos) t = "impl " + trim(t.substr(t.find("> ") + 1));
+    for (const char* word : {"class ", "struct ", "enum ", "union ", "interface ", "trait ", "record ", "protocol ", "object "}) {
+        if ((!strcmp(word, "object ") && syntax.braces) || !drop(word)) continue;
+        if (!strcmp(word, "enum ")) drop("class ") || drop("struct ");
+        static const std::set<std::string> clauses = {"", "final", "extends", "implements", "where", "with", "permits", "for", "sealed"};
+        const std::string name = nameAt(t), after = trim(t.substr(name.size())), next = nameAt(after);
+        if (after == ";" && syntax.braces && !type) return "";  // announced, not defined
+        if (clauses.count(next) && !startsWith(after, "*") && !startsWith(after, "&")) return name;
+        // "class EXPORTED Name {" defines Name; "struct stat st;" merely uses a type.
+        if (after.find_first_of("=;(*&") == std::string::npos && after.back() == '{') return next;
+        break;
+    }
+    for (const char* word : {"def ", "defp ", "defmodule ", "fn ", "func ", "fun ", "function ", "function* ", "sub ", "proc ", "type ", "typealias ", "impl ", "mod ",
+                             "module ", "namespace ", "macro_rules! ", "#define ", "using "}) {
+        if (!drop(word)) continue;
+        if (startsWith(t, "(")) {  // Go method receiver: func (r *T) Name(
+            size_t end = t.find(')');
+            t = end == std::string::npos ? "" : trim(t.substr(end + 1));
         }
-    // C/C++/Java-style definition: "type name(args) {" at column 0.
-    if (!line.empty() && line.find('(') != std::string::npos &&
-        (endsWith(trim(line), "{") || endsWith(trim(line), ")")) && line.find(';') == std::string::npos &&
-        line.find('=') == std::string::npos && !startsWith(t, "//") && !startsWith(t, "#")) {
-        for (const char* control : {"if", "for", "while", "switch", "catch", "return"})
-            if (startsWith(t, std::string(control) + "(") || startsWith(t, std::string(control) + " ")) return "";
-        size_t paren = line.find('(');
-        size_t e = paren;
-        while (e > 0 && isspace((unsigned char)line[e - 1])) --e;
-        size_t b = e;
-        while (b > 0 && (isalnum((unsigned char)line[b - 1]) || line[b - 1] == '_' || line[b - 1] == ':' ||
-                         line[b - 1] == '~'))
-            --b;
-        return line.substr(b, e - b);
+        const std::string kind = trim(word);
+        if (size_t f = t.find(" for "); kind == "impl" && f != std::string::npos) t = trim(t.substr(f + 5));
+        const std::string name = nameAt(t, kind == "namespace" || kind == "module" || kind == "defmodule" ? ".\\" : "");
+        const std::string after = trim(t.substr(name.size()));
+        if (kind == "using" && !startsWith(after, "=")) return "";
+        if (kind == "type" && !syntax.go && !after.empty() && !strchr("=<:", after[0])) return "";
+        if ((kind == "function" || kind == "namespace" || kind == "module" || kind == "fn") && nameAt(after) != "" && nameAt(after) != "where") return "";  // prose
+        return kind == "function" && name == "use" ? "" : name;  // PHP: function ($x) use ($y) {
     }
-    return "";
+    for (const char* word : {"const ", "let ", "var ", "val "})
+        if (drop(word)) {
+            if (drop("mut ") || drop("fn ") || drop("unsafe fn ") || syntax.go || strcmp(word, "const ")) return nameAt(t);
+            variable = modified = true;
+            break;
+        }
+    if (syntax.braces && !syntax.c && !variable) {
+        // `app.use = function (fn) {`, `render: function () {`, `on.done = (e) => {`
+        for (const char* sign : {" = function", " = async function", ": function", ": async function", " = (", " = async ("})
+            if (size_t at = t.find(sign); at != std::string::npos && (sign[strlen(sign) - 1] != '(' || t.find("=>", at) != std::string::npos))
+                return nameBefore(std::string_view(t).substr(0, at));
+        for (const char* sign : {"(function ", " function "})  // route.all(function check (req) {
+            if (size_t at = t.find(sign); at != std::string::npos)
+                if (std::string name = nameAt(std::string_view(t).substr(at + 10)); !name.empty() && trim(t.substr(at + 10 + name.size()))[0] == '(') return name;
+    }
+    for (size_t at; (at = t.find("[]")) != std::string::npos;) t.erase(at, 2);  // int[] sizes, char* names[]
+    const size_t open = t.find('('), value = t.find_first_of("=;{[");
+    if (std::count(t.begin(), t.end(), ')') > std::count(t.begin(), t.end(), '(')) return "";  // the end of a parameter list
+    if (variable && value < open) {  // "NAME", "NAME: TYPE" or "TYPE NAME"
+        const std::string left = trim(t.substr(0, value));
+        const size_t space = left.find_last_of(" *&"), colon = left.find(':');
+        const bool nameFirst = space == std::string::npos || (colon != std::string::npos && left.compare(colon, 2, "::") != 0);
+        const std::string name = nameAt(nameFirst ? left : left.substr(space + 1));
+        return name == "struct" || name == "union" || name == "enum" || name == "class" ? "" : name;
+    }
+    if (!syntax.braces || open == std::string::npos || t.find('=') < open) return "";
+    // `type name(args) {`, `Class::name(args)`, `name() {`: a body follows, or
+    // there is a type in front, which no call has.
+    size_t end = open;
+    while (end > 0 && t[end - 1] == ' ') --end;
+    if (end > 0 && t[end - 1] == '>')  // name<T>(
+        for (int depth = 0; end > 0 && (depth += t[end - 1] == '>' ? 1 : t[end - 1] == '<' ? -1 : 0, --end, depth > 0);) {}
+    const std::string name = nameBefore(std::string_view(t).substr(0, end)), before = trim(t.substr(0, end - name.size()));
+    static const std::set<std::string> control = {"", "$", ":", "operator", "if", "for", "while", "switch", "catch", "return", "foreach", "synchronized", "using", "lock",
+        "with", "when", "constexpr", "await", "function", "sizeof", "elseif", "do", "else", "fixed", "assert", "typeof", "in", "of", "new", "throw", "yield"};
+    static const std::set<std::string> expression = {"return", "raise", "throw", "await", "yield", "assert", "new", "del", "delete", "else", "case", "and", "or",
+        "not", "typeof", "in", "is", "goto", "echo", "print", "co_await", "co_return", "co_yield"};
+    if (control.count(name) || isdigit((unsigned char)name[0])) return "";
+    if (!before.empty() && (expression.count(nameAt(before)) || !(nameChar(before[0]) || strchr("<@", before[0])) || strchr(",:<.@", before.back()) ||
+                            before.find_first_of("=|+!\"'(){};%/\\^-") != std::string::npos || before.find(" ?") != std::string::npos ||
+                            before.find("&&") != std::string::npos || before.find("<<") != std::string::npos))
+        return "";
+    const bool macro = syntax.c && before.empty() && std::none_of(name.begin(), name.end(), [](char c) { return islower((unsigned char)c); });
+    // At the margin of a C file the type may be on the line above.
+    const bool typed = !before.empty() || modified, bare = column0 && !macro && (syntax.c || name.find("::") != std::string::npos);
+    const char last = t.back();
+    if (endsWith(t, ") (")) return name;                                                                        // shell: a subshell for a body
+    if (last == ',' || last == '(') return bare || modified || (typed && (column0 || last == '(')) ? name : "";  // more parameters below
+    const size_t body = t.find('{', open);
+    size_t close = open;
+    for (int depth = 0; close < t.size() && ((depth += t[close] == '(' ? 1 : t[close] == ')' ? -1 : 0) > 0); ++close) {}
+    const std::string after = close < t.size() ? trim(t.substr(close + 1)) : ",";
+    if (startsWith(after, "=>")) return typed ? name : "";  // C#, Dart: int Size() => count;
+    if (t.find(';') < body || std::count(t.begin(), t.end(), '(') != std::count(t.begin(), t.end(), ')') || (!after.empty() && strchr(".,?=[+|<>~!", after[0]))) return "";
+    if (body != std::string::npos) {
+        if (macro) return nameBefore(trim(t.substr(open + 1, close - open - 1)));  // TEST(Suite, Name) {
+        return last == '{' || last == '}' ? name : "";
+    }
+    return (typed || bare) && (last == ')' || endsWith(t, " const") || endsWith(t, " noexcept") || endsWith(t, " override")) ? name : "";
 }
 
 int kitFind(const std::vector<std::string>& a) {
@@ -876,6 +1028,8 @@ int kitSym(const std::vector<std::string>& a, bool refs) {
     int n = 0;
     for (const auto& f : files) {
         int ln = 0;
+        const Syntax syntax = syntaxOf(f);
+        bool group = false;  // inside Go's "const ( ... )": one name per line
         for (const auto& line : splitLines(f.text)) {
             ++ln;
             if (n >= 200) break;
@@ -891,9 +1045,10 @@ int kitSym(const std::vector<std::string>& a, bool refs) {
                 }
                 continue;
             }
-            std::string d = declName(line);
+            if (syntax.go && line[0] != '\t') group = line == "const (" || line == "var (" || line == "type (";
+            std::string d = group && line[0] == '\t' ? nameAt(std::string_view(line).substr(1)) : declName(line, syntax);
             if (d.empty()) continue;
-            std::string base = d.substr(d.rfind(':') == std::string::npos ? 0 : d.rfind(':') + 1);
+            std::string base = d.substr(d.find_last_of(":.\\") + 1);
             if (want == "." || base == want || d == want || fuzzyScore(want, base) >= 0.95)
                 printf("%s:%d: %s\n", codePathLabel(f.path).c_str(), ln, sanitizeTerminal(trim(line).substr(0, 160)).c_str()), ++n;
         }

@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <set>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 
@@ -11,6 +12,7 @@
 #include "../src/kit_lint.h"
 #include "../src/kit_ops.h"
 #include "../src/process.h"
+#include "local_server.h"
 
 using namespace pocket;
 using namespace pocket::test;
@@ -27,6 +29,22 @@ TEST(kit_Html_To_Text_Keeps_Structure_Drops_Noise) {
     CHECK(t.find("- one") != std::string::npos && t.find("docs [1]") != std::string::npos);
     CHECK(links.size() == 1 && links[0] == "/doc");
     CHECK(urlDecode("a%20b+c%2F") == "a b c/");
+    return "";
+}
+
+TEST(kit_Html_To_Text_Survives_Real_Markup) {
+    std::vector<std::string> links;
+    // Inline code holds '<' and "</b>"; it ends at its own end tag only.
+    CHECK_EQ(trim(htmlToText("<p>a</p><script>for (i = 0; i < 3; i++) s += '</b><p>x</p>';</script><p>b</p>")), "a\n\nb");
+    // No </head> is needed for the page to have a body.
+    CHECK(htmlToText("<head><title>T</title><meta charset=utf-8><body><p>Text.</p>").find("Text.") != std::string::npos);
+    CHECK_EQ(trim(htmlToText("<p>Voil\xC3\xA0, \xC3\xA0\xC2\xA0" "bient\xC3\xB4t</p>")), "Voil\xC3\xA0, \xC3\xA0 bient\xC3\xB4t");
+    CHECK_EQ(trim(htmlToText("<a title=\"a > b\" href=\"/x\">Save</a>", &links)), "Save [1]");
+    CHECK(links.size() == 1 && links[0] == "/x");
+    CHECK_EQ(trim(htmlToText("<p>if a < b and c > d</p>")), "if a < b and c > d");
+    CHECK(htmlToText("<p title=\"never closed>First</p><p>Second</p>").find("Second") != std::string::npos);
+    CHECK(htmlToText("<pre>a:\n  b: 1\n\tc: 2</pre>").find("a:\n  b: 1\n\tc: 2") != std::string::npos);
+    CHECK_EQ(trim(htmlToText("<title>Shop</title><p>x</p><svg><title>Cart</title></svg>")), "# Shop\n\nx");
     return "";
 }
 
@@ -53,6 +71,12 @@ TEST(kit_Slop_Scan_Finds_Placeholders_And_Tells) {
     CHECK(prose.size() == 1);
     CHECK(slopScan("a.json", "{bad").size() == 1);
     CHECK(slopScan("clean.c", "int main(void) { return 0; }\n").empty());
+    // A line of equals signs underlines a heading unless a conflict is open.
+    CHECK(slopScan("README.rst", "Install\n=======\n").empty());
+    CHECK(slopScan("a.c", "<<<<<<< HEAD\nint a;\n=======\nint b;\n>>>>>>> topic\n").size() == 3);
+    // These may hold comments.
+    CHECK(slopScan("web/tsconfig.json", "{\n  // strict\n  \"strict\": true\n}\n").empty());
+    CHECK(slopScan(".vscode/settings.json", "{ /* mine */ }\n").empty());
     return "";
 }
 
@@ -184,6 +208,77 @@ TEST(kit_Code_Discovery_Handles_Unversioned_Projects_And_Outline) {
     CHECK(kitCall({"find", "NativeWidget"}).out.find("source.cpp:1") != std::string::npos);
     CHECK_EQ(kitCall({"find", "   "}).code, 1);
     CHECK_EQ(kitCall({"refs", ""}).code, 1);
+    return "";
+}
+
+TEST(kit_Sym_Finds_Definitions_And_Nothing_Else) {
+    struct Line { const char *text, *name; };  // name: what the line declares, "" = nothing
+    const std::vector<std::pair<std::string, std::vector<Line>>> samples = {
+        {"a.py", {{"class Invoice:", "Invoice"}, {"    async def total(self):", "total"}, {"function by decorating instead.", ""}, {"x = f(1)", ""}}},
+        {"a.go", {{"func Run() error {", "Run"}, {"func (e *Engine) Serve(a string) {", "Serve"}, {"type Kind int", "Kind"}, {"const (", ""},
+                  {"\tModeA = iota", "ModeA"}, {")", ""}, {"var errMissing = errors.New(\"x\")", "errMissing"}, {"\tif err := f(); err != nil {", ""}, {"\treturn f(x)", ""}}},
+        {"a.rs", {{"pub(crate) fn parse<T>(x: T) -> T {", "parse"}, {"impl<'a> Display for Color<'a> {", "Color"}, {"pub const fn empty() -> Set {", "empty"},
+                  {"macro_rules! check {", "check"}, {"    match x {", ""}}},
+        {"a.c", {{"static int hits = 0;", "hits"}, {"void *alloc(size_t n) {", "alloc"}, {"typedef void (*Callback)(int);", "Callback"}, {"#  define LIMIT 10", "LIMIT"},
+                 {"struct point {", "point"}, {"} Point;", "Point"}, {"int open_all(const char *a,", "open_all"}, {"             const char *b) {", ""},
+                 {"struct point p;", ""}, {"    struct stat st;", ""}, {"    } else if (x) {", ""}, {"    while (next(p)) {", ""}, {"    return compute(a);", ""},
+                 {"    printf(\"%d\", x);", ""}}},
+        {"a.cpp", {{"namespace pocket {", "pocket"}, {"int Session::load(const std::string& id) {", "load"}, {"template <class T> T largest(T a, T b) {", "largest"},
+                   {"using Names = std::vector<std::string>;", "Names"}, {"class EXPORTED Widget : public Base {", "Widget"}, {"    ~Widget() { close(); }", "~Widget"},
+                   {"TEST(area_Name) {", "area_Name"}, {"    std::string text = join(a, b);", ""}, {"    std::vector<int> values(10);", ""},
+                   {"    for (auto& x : all(y)) {", ""}, {"    std::sort(a.begin(), a.end());", ""}, {"    if (auto r = f(x); r.ok) {", ""}}},
+        {"A.java", {{"public class Shop<T> {", "Shop"}, {"    private static <T> T[] arrayOf(T... args) {", "arrayOf"}, {"    static final int LIMIT = 3;", "LIMIT"},
+                    {"    } catch (IOException e) {", ""}, {"        return new Shop(name);", ""}, {"        log.info(\"x\");", ""}}},
+        {"A.cs", {{"    public object? Find(string? key)", "Find"}, {"    public int Size() => count;", "Size"}, {"    public new int Total()", "Total"},
+                  {"    using (var f = Open()) {", ""}, {"    object value = reader.Value;", ""}}},
+        {"a.php", {{"abstract class Client {", "Client"}, {"    public function send($x): int {", "send"}, {"    public static $calls = 0;", "calls"},
+                   {"    return array_map(function ($x) use ($y) {", ""}}},
+        {"a.js", {{"app.use = function (fn) {", "use"}, {"export const load = async (id) => {", "load"}, {"  render: function () {", "render"}, {"  if (ready) {", ""},
+                  {"  setTimeout(() => {", ""}}},
+        {"a.ts", {{"export interface Options {", "Options"}, {"export type Id = string", "Id"}, {"  async fetchAll(url: string): Promise<void> {", "fetchAll"},
+                  {"  } else {", ""}, {"  type Plugin,", ""}}},
+        {"a.kt", {{"object Registry {", "Registry"}, {"data class User(val name: String)", "User"}, {"suspend fun restore(): User {", "restore"}}},
+        {"a.sh", {{"deploy() {", "deploy"}, {"function clean {", "clean"}, {"inner () (", "inner"}, {"type deploy > /dev/null 2>&1 || die", ""}, {"for i in $(seq 3); do", ""}}},
+        {"notes.md", {{"class of problems", ""}, {"def not a function", ""}, {"let us see", ""}}},
+    };
+    KitScratch scratch;
+    KitWorkingDirectory cwd(scratch.path);
+    CHECK(!cwd.previous.empty());
+    std::string want, got;
+    for (const auto& [file, lines] : samples) {
+        std::string text;
+        for (const auto& line : lines) text += std::string(line.text) + "\n";
+        CHECK(atomicWriteFile(file, text).ok);
+    }
+    std::set<std::string> expected, listed;
+    for (const auto& [file, lines] : samples)
+        for (size_t i = 0; i < lines.size(); ++i)
+            if (*lines[i].name) expected.insert(file + ":" + std::to_string(i + 1) + ": " + trim(lines[i].text));
+    for (const auto& line : splitLines(kitCall({"sym"}).out)) if (!line.empty()) listed.insert(line);
+    for (const auto& line : expected) if (!listed.count(line)) want += "\n  missing " + line;
+    for (const auto& line : listed) if (!expected.count(line)) want += "\n  wrong   " + line;
+    CHECK_EQ(want, "");
+    for (const auto& [file, lines] : samples)
+        for (size_t i = 0; i < lines.size(); ++i)
+            if (*lines[i].name && kitCall({"sym", lines[i].name}).out.find(file + ":" + std::to_string(i + 1) + ":") == std::string::npos)
+                got += "\n  " + file + ":" + std::to_string(i + 1) + " is not " + lines[i].name;
+    CHECK_EQ(got, "");
+    return "";
+}
+
+TEST(kit_Code_Discovery_Names_What_It_Left_Out) {
+    KitScratch scratch;
+    KitWorkingDirectory cwd(scratch.path);
+    CHECK(!cwd.previous.empty());
+    SpawnOpts git;
+    git.exe = "git";
+    git.argv = {"git", "init", "--quiet"};
+    CHECK(spawn(git).exitCode == 0);
+    CHECK(ensureDir("build").ok && atomicWriteFile("build/gen.py", "def generated():\n    pass\n").ok && atomicWriteFile("a.py", "def mine():\n    pass\n").ok);
+    git.argv = {"git", "add", "."};
+    CHECK(spawn(git).exitCode == 0);
+    auto found = kitCall({"sym", "generated"});
+    CHECK(found.out.find("no definitions") != std::string::npos && found.err.find("not searched: 1 project file") != std::string::npos);
     return "";
 }
 
@@ -455,6 +550,15 @@ TEST(kit_Seo_Ignores_Comments_Scripts_And_Arbitrary_Length_Targets) {
     CHECK(atomicWriteFile(file, "<html lang=en><title>About</title><h1>About</h1><link rel=canonical href=''><script type='application/ld+json'>{broken}</script>").ok);
     auto malformed = kitCall({"seo", file});
     CHECK(malformed.code == 1 && malformed.out.find("no usable href") != std::string::npos && malformed.out.find("not valid JSON-LD") != std::string::npos);
+    return "";
+}
+
+TEST(kit_Web_Tells_An_Error_Page_From_The_Content) {
+    LocalServer server({http("<p>Nothing here.</p>", 404, "Content-Type: text/html\r\n"), http("<h1>Limits</h1><p>60 per minute.</p>", 200, "Content-Type: text/html\r\n")});
+    auto missing = kitCall({"web", server.url});
+    CHECK(missing.code == 1 && missing.out.find("Nothing here.") != std::string::npos && missing.err.find("HTTP 404") != std::string::npos);
+    auto page = kitCall({"web", server.url});
+    CHECK(page.code == 0 && page.err.empty() && page.out.find("60 per minute.") != std::string::npos);
     return "";
 }
 
