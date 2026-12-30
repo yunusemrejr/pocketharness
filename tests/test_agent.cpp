@@ -4706,9 +4706,10 @@ TEST(agent_Bound_Reasoning_Is_Dropped_When_Pictures_Are) {
         CHECK_EQ(agent.runTurn("look").empty(), !fail);
     }
     CHECK_EQ(kept(agent), std::string("+----"));
-    CHECK(agent.compactNow().empty());
-    CHECK_EQ(script.seen.back().messages.size(), (size_t)1);
     fail = false;
+    const size_t before = script.seen.size();
+    CHECK(agent.compactNow().empty());
+    CHECK_EQ(script.seen[before].messages.size(), (size_t)1);
 
     // The log does not keep pictures the model looked at by itself, so after a
     // restart they are missing. A summary may have replaced them by then (0),
@@ -4728,14 +4729,14 @@ TEST(agent_Bound_Reasoning_Is_Dropped_When_Pictures_Are) {
         CHECK(log("user", "third") && log("assistant", "three", thought));
         AgentOpts again = opts;
         again.sessionId = id.value;
-        Agent before(again);
-        CHECK(before.restore(id.value).ok);
-        CHECK_EQ(kept(before), std::string("+--"));
+        Agent early(again);
+        CHECK(early.restore(id.value).ok);
+        CHECK_EQ(kept(early), std::string("+--"));
         CHECK(log("compact", "what happened", json::Object{{"cut", tail ? 2 : 4}, {"summary", "what happened"}}));
         CHECK(log("user", "fourth") && log("assistant", "four", thought) && log("user", "fifth") && log("assistant", "five", thought));
-        Agent after(again);
-        CHECK(after.restore(id.value).ok);
-        CHECK_EQ(kept(after), std::string(tail ? "----" : "-++"));
+        Agent late(again);
+        CHECK(late.restore(id.value).ok);
+        CHECK_EQ(kept(late), std::string(tail ? "----" : "-++"));
     }
     rmRf(home);
     return "";
