@@ -227,6 +227,30 @@ TEST(transport_Provider_Headers_And_Query_Stay_Out_Of_Argv) {
     return "";
 }
 
+TEST(transport_Errors_Do_Not_Repeat_Secrets) {
+    std::string dir = makeTempDir("pocket-http-echo");
+    HomeGuard home(dir);
+    EnvGuard key("POCKET_FIXTURE_KEY", "sk-fixture-1234567890"), tenant("POCKET_FIXTURE_TENANT", "tenant-secret-42"), region("POCKET_FIXTURE_REGION", "europe");
+    LocalServer server(3, [](size_t i, const std::string& request) {
+        json::Object error{{"message", "no access with " + request.substr(0, request.find("\r\n\r\n"))}};
+        return http(json::stringify(json::Object{{"error", error}}), i ? 401 : 429);
+    });
+    auto req = requestFor(server);
+    req.model.provider.keyEnv = "POCKET_FIXTURE_KEY";
+    req.model.provider.headers = {{"X-Tenant-Token", "id=${POCKET_FIXTURE_TENANT}"}, {"X-Region", "${POCKET_FIXTURE_REGION}"}};
+    std::string notices;
+    ChatCallbacks cb;
+    cb.onNotice = [&](const std::string& text) { notices += text; };
+    auto r = chatRequest(req, cb);  // a retry with a notice, then the final error
+    server.join();
+    CHECK(!r.ok && server.requests.back().find("sk-fixture-1234567890") != std::string::npos);
+    CHECK(r.error.find("Bearer ***") != std::string::npos && r.error.find("id=***") != std::string::npos && r.error.find("europe") != std::string::npos);
+    CHECK(!notices.empty());
+    for (const std::string& text : {r.error, notices}) CHECK(text.find("sk-fixture") == std::string::npos && text.find("tenant-secret") == std::string::npos);
+    rmRf(dir);
+    return "";
+}
+
 TEST(transport_Large_Bodies_Are_Sent_Without_Waiting) {
     std::string dir = makeTempDir("pocket-http-expect");
     HomeGuard hg(dir);

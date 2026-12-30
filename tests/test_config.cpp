@@ -393,8 +393,10 @@ TEST(config_Provider_Entry_Can_Adjust_A_Builtin) {
     CHECK(!load(R"({"providers":{"anthropic":{"base_url":"https://proxy.example/v1"}}})").ok);
     CHECK(!load(R"({"providers":{"unheard-of":{"key_env":"SOME_KEY"}}})").ok);
     for (const char* bad : {R"({"timeout":0})", R"({"timeout":1.5})", R"({"cache_ttl":"2h"})", R"({"prompt_cache":"yes"})",
-                            R"({"price":{"input":-1}})", R"({"body":{"messages":[]}})", R"({"body":[1]})", R"({"auth_header":"a b"})"})
+                            R"({"price":{"input":-1}})", R"({"body":{"messages":[]}})", R"({"body":[1]})", R"({"auth_header":"a b"})",
+                            R"({"body":{"user":{"api_key":"sk-1234"}}})", R"({"body":{"extra":[{"tenant":"${TENANT}"}]}})"})
         if (load(std::string("{\"providers\":{\"openai\":") + bad + "}}").ok) return std::string("accepted ") + bad;
+    CHECK(load(R"({"providers":{"openai":{"body":{"prompt_cache_key":"a team of forty-two people","eos_token":"</s>","tokenizer":{"mode":"mistral-common-v3"},"max_tokens":5}}}})").ok);
     rmRf(dir);
     return "";
 }

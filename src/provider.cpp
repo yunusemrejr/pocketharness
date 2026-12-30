@@ -1623,7 +1623,22 @@ SentFeatures sentFeatures(const ChatRequest& req) {
 }
 }  // namespace
 
-Result<ChatResponse> chatRequest(const ChatRequest& original, const ChatCallbacks& cb) {
+Result<ChatResponse> chatRequest(const ChatRequest& original, const ChatCallbacks& callbacks) {
+    // Some providers quote what they reject, and errors end up in session files.
+    auto hide = [&](std::string text) {
+        const ProviderCfg& p = original.model.provider;
+        Secrets secrets;
+        if (auto key = providerApiKey(p); key.ok) secrets.add("key", {{p.keyEnv, key.value}});
+        for (const auto* values : {&p.headers, &p.query})
+            for (const auto& [name, value] : *values) {
+                NamedValues used;
+                (void)expandEnvRefs(value, &used);
+                secrets.add(name, used);
+            }
+        return secrets.hide(std::move(text));
+    };
+    ChatCallbacks cb = callbacks;
+    if (cb.onNotice) cb.onNotice = [&](const std::string& text) { callbacks.onNotice(hide(text)); };
     // Learned wire quirks apply before the first attempt; a recognizable 400
     // teaches a new one and retries once per quirk. Nothing to configure.
     ChatRequest req = original;
@@ -1641,6 +1656,7 @@ Result<ChatResponse> chatRequest(const ChatRequest& original, const ChatCallback
     for (int learned = 0;; ++learned) {
         int64_t t0 = nowMs();
         auto r = chatRequestOnce(req, cb);
+        if (!r.ok) r.error = hide(std::move(r.error));
         r.value.replayDropped = r.ok && req.dropReplay && !original.dropReplay;
         bool payloadFault = !r.ok && startsWith(r.error, "HTTP 4") && !startsWith(r.error, "HTTP 429");
         if (r.ok || (!payloadFault && r.error != "cancelled"))

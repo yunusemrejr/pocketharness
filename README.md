@@ -682,7 +682,7 @@ About a model (in `models`, or in `providers` as defaults for all of theirs):
 | `stream_usage` | `false` for old servers that reject `stream_options` |
 | `prompt_cache` | `false` turns caching hints off. `"explicit"` sends `cache_control` markers to a gateway pocket does not recognize as needing them |
 | `cache_ttl` | `"1h"` keeps marked prefixes for an hour instead of five minutes, at a higher write price: worth it when you pause for longer than that |
-| `body` | Extra request fields, merged last. `null` removes one |
+| `body` | Extra request fields, merged last. `null` removes one. No place for credentials: use `headers` or `query` |
 | `price` | USD per 1M tokens, for cost estimates where the catalog has none |
 
 Matching explicit `provider:model` specs inherit the alias settings too.

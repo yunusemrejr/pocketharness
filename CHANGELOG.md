@@ -50,6 +50,8 @@ provider entries, and less time spent between model and tool.
   server-side fallbacks work when switched on through `headers` and `body`.
 - Show the first error of a broken stream, not the last, and which field of a
   request a server objects to.
+- Mask keys that a provider repeats in its errors, which end up in session files,
+  and refuse credentials in `body`, where other processes could read them.
 - Name misspelled config keys instead of ignoring them.
 
 **Sandbox**

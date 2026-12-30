@@ -180,6 +180,13 @@ Result<std::string> expandEnvRefs(const std::string& value, NamedValues* used = 
 // True for a setting that by its name holds a credential. Switches, numbers
 // and paths do not, whatever they are called (MAX_TOKENS, TOKEN_FILE).
 bool holdsCredential(const std::string& name, const std::string& value);
+// Values that belong in no error, log or model context, though a server may
+// repeat them: gathered as ${NAME}s are replaced.
+struct Secrets {
+    std::vector<std::string> values{};
+    void add(const std::string& setting, const NamedValues& used);  // those that are, by name or looks
+    std::string hide(std::string text) const;                       // each as ***
+};
 
 // True for plain-http loopback URLs (local daemons: LM Studio, Ollama,
 // llama.cpp). Loopback providers need no API key: nothing secret crosses

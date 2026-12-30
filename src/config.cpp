@@ -214,6 +214,22 @@ VoidResult parseNamedValues(const json::Value& v, const std::string& who, NamedV
     return VoidResult::Ok();
 }
 
+// Where extra request fields hold what they may not: they reach child
+// processes with the other settings, and nothing replaces ${NAME} in them.
+std::string misplacedSecret(const json::Value& v, const std::string& path) {
+    if (v.isStr()) {
+        const std::string name = path.substr(path.rfind('.') + 1);
+        const std::string& text = v.asStr();
+        // prompt_cache_key and eos_token are ordinary request fields.
+        const bool plain = endsWith(name, "cache_key") || (text.size() < 16 && name.find("token") != std::string::npos);
+        return (!plain && holdsCredential(name, text)) || text.find("${") != std::string::npos ? path : "";
+    }
+    std::string found;
+    for (const auto& [key, value] : v.asObj()) if (found.empty()) found = misplacedSecret(value, path + "." + key);
+    for (const auto& value : v.asArr()) if (found.empty()) found = misplacedSecret(value, path);
+    return found;
+}
+
 // Request options, shared by providers (defaults for all their models) and
 // models. Only keys that are present change `o`.
 VoidResult parseOptions(const json::Value& v, const std::string& who, ModelOptions& o) {
@@ -253,6 +269,8 @@ VoidResult parseOptions(const json::Value& v, const std::string& who, ModelOptio
     if (v.has("body")) {
         const auto& body = v.at("body");
         if (!body.isObj()) return err("body must be an object of extra request fields");
+        if (const std::string name = misplacedSecret(body, "body"); !name.empty())
+            return err(name + ": credentials and ${NAME} belong in \"headers\" or \"query\"");
         for (const char* owned : {"model", "messages", "system", "tools", "stream", "input", "instructions"})
             if (body.has(owned)) return err(std::string("body cannot set \"") + owned + "\" (pocket owns it)");
         json::Object merged = o.body.isObj() ? o.body.asObj() : json::Object{};
@@ -795,6 +813,20 @@ bool holdsCredential(const std::string& name, const std::string& value) {
     for (const char* end : {"key", "auth", "_pass", "_pat", "_pwd", "passphrase", "cookie"})
         if (endsWith(n, end)) return true;
     return false;
+}
+
+void Secrets::add(const std::string& setting, const NamedValues& used) {
+    for (const auto& [variable, v] : used)
+        if (v.size() >= 6 && (holdsCredential(setting, v) || holdsCredential(variable, v) ||
+                              (v.size() >= 20 && v.find_first_of("/ ") == std::string::npos) ||
+                              (v.find("://") != std::string::npos && v.find('@') != std::string::npos)))
+            values.push_back(v);
+}
+
+std::string Secrets::hide(std::string text) const {
+    for (const auto& secret : values)
+        for (size_t at = 0; (at = text.find(secret, at)) != std::string::npos; at += 3) text.replace(at, secret.size(), "***");
+    return text;
 }
 
 Result<std::string> expandEnvRefs(const std::string& value, NamedValues* used) {

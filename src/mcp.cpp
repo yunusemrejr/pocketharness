@@ -409,14 +409,6 @@ void grantNamed(std::vector<std::string>& roots, const std::string& path, bool p
     }
 }
 
-// A value that must not reach the model: by the name of the setting or of the
-// variable it comes from, or by its looks.
-bool confidential(const std::string& setting, const std::string& variable, const std::string& value) {
-    return holdsCredential(setting, value) || holdsCredential(variable, value) ||
-           (value.size() >= 20 && value.find_first_of("/ ") == std::string::npos) ||
-           (value.find("://") != std::string::npos && value.find('@') != std::string::npos);
-}
-
 // A header value must be plain text; anything else travels as base64.
 std::string headerValue(const std::string& v) {
     const bool plain = !v.empty() && v.front() != ' ' && v.back() != ' ' &&
@@ -449,22 +441,18 @@ struct McpConnection {
     std::string trouble;                // why the last start failed
     std::string url;
     std::vector<std::string> headers;
-    std::vector<std::string> secrets;   // see confidential()
+    Secrets secrets;                    // must not reach the model
     std::vector<Tool> tools;
     long lastId = 0;
 
     void say(ToolEnv& env, const std::string& text) const {
         if (env.onEvent) env.onEvent("mcp " + cfg.name + ": " + text);
     }
-    std::string hide(std::string text) const {
-        for (const auto& secret : secrets)
-            for (size_t at = 0; (at = text.find(secret, at)) != std::string::npos; at += 3) text.replace(at, secret.size(), "***");
-        return text;
-    }
+    std::string hide(std::string text) const { return secrets.hide(std::move(text)); }
     Result<std::string> expand(const std::string& setting, const std::string& value) {
         NamedValues used;
         auto r = expandEnvRefs(value, &used);
-        for (const auto& [variable, v] : used) if (v.size() >= 6 && confidential(setting, variable, v)) secrets.push_back(v);
+        secrets.add(setting, used);
         return r;
     }
 
@@ -783,7 +771,7 @@ struct McpConnection {
         lost = lost || open;
         expired = false;
         end();
-        secrets.clear();
+        secrets = {};
         if (!cfg.url.empty()) trouble = prepareEndpoint(env);
         else {
             say(env, "starting " + cfg.command);
