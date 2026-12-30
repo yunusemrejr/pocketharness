@@ -52,6 +52,19 @@ TEST(transport_Stream_And_Nonstream_Fallback) {
     return "";
 }
 
+TEST(transport_Reused_Tool_Call_Ids_Become_Unique) {
+    std::string dir = makeTempDir("pocket-http-ids");
+    HomeGuard hg(dir);
+    LocalServer server({http(R"({"choices":[{"message":{"content":null,"tool_calls":[{"id":"x","function":{"name":"read","arguments":"{}"}},{"id":"x","function":{"name":"read","arguments":"{}"}},{"id":"y","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})")});
+    auto r = chatRequest(requestFor(server), {});
+    CHECK(r.ok && r.value.calls.size() == 3);
+    const auto& calls = r.value.calls;
+    CHECK(calls[0].id == "x" && calls[2].id == "y");
+    CHECK(!calls[1].id.empty() && calls[1].id != "x" && calls[1].id != "y");  // each result needs its own call
+    rmRf(dir);
+    return "";
+}
+
 TEST(transport_Throwing_Callback_Cleans_Private_Request_Staging) {
     std::string dir = makeTempDir("pocket-http-throw");
     HomeGuard hg(dir);
@@ -113,6 +126,17 @@ TEST(transport_Partial_And_Error_Streams_Fail_Closed) {
     CHECK_EQ(r.error, "HTTP 422: tools.0.strict: Extra inputs are not permitted; n: Field required");
     server.join();
     CHECK_EQ(server.requests.size(), (size_t)7);
+    // Somebody has read the beginning, so not even a passing error is retried.
+    LocalServer shown({http("data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\ndata: {\"error\":{\"message\":\"Provider returned error\"}}\n\n"),
+                       http(R"({"choices":[{"message":{"content":"again"}}]})")});
+    std::string visible;
+    ChatCallbacks cb;
+    cb.onToken = [&](std::string_view token) { visible += token; };
+    r = chatRequest(requestFor(shown), cb);
+    CHECK(!r.ok && r.error.find("Provider returned error") != std::string::npos);
+    CHECK_EQ(visible, std::string("half"));
+    shown.stop();
+    CHECK_EQ(shown.requests.size(), (size_t)1);
     rmRf(dir);
     return "";
 }

@@ -1180,11 +1180,13 @@ TEST(agent_Goal_Cancel_Persist_Resume_Clear) {
     std::atomic<bool> cancel{false};
     opts.cancel = &cancel;
     int plans = 0, work = 0, audits = 0;
+    bool cached = false;
     std::string resumedPrompt;
     opts.request = [&](const ChatRequest& req, const ChatCallbacks&) {
         ChatResponse r;
         if (req.system.find("planning council") != std::string::npos) {
             ++plans;
+            cached |= req.reusePrefix;
             r.text = "INTENT: complete the task";
         } else if (req.system.find("audit") != std::string::npos) {
             ++audits;
@@ -1206,6 +1208,7 @@ TEST(agent_Goal_Cancel_Persist_Resume_Clear) {
     CHECK_EQ(first.goal(), std::string("finish the important work"));
     CHECK_EQ(sessionLoadMeta(id.value).value.goalStatus, std::string("paused"));
     CHECK_EQ(plans, 1);
+    CHECK(!cached);  // asked once, so not worth a cache write
     CHECK_EQ(work, 1);
     CHECK_EQ(audits, 0);
     cancel.store(false);
@@ -4212,6 +4215,7 @@ bool samePrefix(const ChatRequest& longer, const ChatRequest& shorter) {
 TEST(agent_Compaction_Reads_The_Log_From_A_Warm_Cache) {
     // 0: warm cache. 1: cold cache. 2: warm, but the model calls a tool
     // instead of summarizing. 3: warm, but the user picked a fast summarizer.
+    // The conversation is gone after that, and with it the cache.
     for (int mode = 0; mode < 4; ++mode) {
         CacheScript script;
         script.reply = [&](size_t, const ChatRequest& req, ChatResponse& r) {
@@ -4226,6 +4230,7 @@ TEST(agent_Compaction_Reads_The_Log_From_A_Warm_Cache) {
         opts.model = resolveModel(defaultConfig(), "glm").value;
         opts.model.context = 200000;
         opts.workingContextTokens = 0;
+        opts.thinking = "medium";
         if (mode == 3) opts.fast = {resolveModel(defaultConfig(), "deepseek").value};
         opts.request = std::ref(script);
         Agent agent(opts);
@@ -4235,7 +4240,7 @@ TEST(agent_Compaction_Reads_The_Log_From_A_Warm_Cache) {
         CHECK(agent.compactNow().empty());
         const ChatRequest& ask = script.seen[before];
         if (mode == 0 || mode == 2) {
-            CHECK(samePrefix(ask, last) && ask.thinking == last.thinking && ask.maxTokens == last.maxTokens);
+            CHECK(samePrefix(ask, last) && ask.thinking == "medium" && last.thinking == "medium" && ask.maxTokens == last.maxTokens);
             CHECK_EQ(ask.messages.size(), last.messages.size() + 2);  // the last answer and the request to summarize
             CHECK(ask.reusePrefix);
         } else {
@@ -4247,6 +4252,30 @@ TEST(agent_Compaction_Reads_The_Log_From_A_Warm_Cache) {
         CHECK(agent.messages()[0].content.find(mode == 0 ? "SUMMARY-IN-PLACE" : "SUMMARY-SEPARATE") != std::string::npos);
         CHECK_EQ(agent.messageCount(), (size_t)9);  // summary plus the usual tail
         CHECK(agent.stats().inTokens == 30000 * (long)script.seen.size());  // every attempt is billed
+        CHECK(agent.compactNow().empty());
+        CHECK_EQ(script.seen.back().messages.size(), (size_t)1);
+    }
+    return "";
+}
+
+TEST(agent_Summary_That_Does_Not_Fit_The_Window_Is_Made_Separately) {
+    CacheScript script;
+    script.reply = [&](size_t n, const ChatRequest&, ChatResponse& r) {
+        used(r, n < 5 ? 9000 : 30000, n < 5 ? 8500 : 29000);
+        r.text = "answer";
+    };
+    AgentOpts opts;
+    opts.model = resolveModel(defaultConfig(), "glm").value;
+    opts.workingContextTokens = 0;
+    for (long window : {200000, 36000}) {  // the smaller one has no room for an answer after the conversation
+        opts.model.context = window;
+        script.seen.clear();
+        opts.request = std::ref(script);
+        Agent agent(opts);
+        for (int i = 0; i < 5; ++i) CHECK(agent.runTurn("question " + std::to_string(i)).empty());
+        CHECK(agent.compactNow().empty());
+        CHECK_EQ(script.seen.size(), (size_t)6);
+        CHECK_EQ(script.seen.back().messages.size(), (size_t)(window == 200000 ? 11 : 1));
     }
     return "";
 }
@@ -4343,17 +4372,23 @@ TEST(agent_Effort_Weighs_Thinking_Against_Reading_Again) {
 
 TEST(agent_Learns_That_Effort_Keys_The_Cache) {
     // "glm" is not documented either way. One provider loses the cached prefix
-    // with every new level, the other never does.
-    for (bool keyed : {true, false}) {
+    // with every new level, another never does, and a third lost it once, by accident.
+    for (const std::string kind : {"keyed", "kept", "accident"}) {
+        const bool keyed = kind == "keyed";
         std::string home = makeTempDir("pocket-effort-learn");
         HomeGuard guard(home);
         DoubleTools tools;
         CHECK(tools.ok && boxWrite(tools.auth, "note.txt", "evidence", 0644).ok);
         std::map<std::string, long> cached;  // per level: how much of the conversation it has seen
         long prompt = 20000;
+        std::string level;
+        int changes = 0;
         CacheScript script;
         script.reply = [&](size_t n, const ChatRequest& req, ChatResponse& r) {
             long& have = cached[keyed ? req.thinking : "any"];
+            changes += !level.empty() && level != req.thinking;
+            if (kind == "accident" && changes == 1 && level != req.thinking) have = 0;
+            level = req.thinking;
             used(r, prompt += 1000, have);
             have = prompt;
             if (n % 6 == 0) r.text = "Finished.";
@@ -4369,6 +4404,7 @@ TEST(agent_Learns_That_Effort_Keys_The_Cache) {
         Agent agent(opts);
         for (int i = 0; i < 4; ++i) (void)agent.runTurn("say hello " + std::to_string(i));
         CHECK_EQ(effortKeysCache(opts.model), keyed);
+        CHECK(changes > 2);
         rmRf(home);
     }
     return "";
@@ -4629,6 +4665,77 @@ TEST(agent_Bound_Reasoning_Is_Dropped_When_History_Changes) {
             for (size_t i = 0; i < all.size(); ++i)
                 if (all[i].role == "assistant") CHECK_EQ(all[i].replay.has("thinking"), !bound || i + 1 == all.size());
         }
+    }
+    rmRf(home);
+    return "";
+}
+
+TEST(agent_Bound_Reasoning_Is_Dropped_When_Pictures_Are) {
+    std::string home = makeTempDir("pocket-bound-pictures");
+    HomeGuard guard(home);
+    CHECK(atomicWriteFile(home + "/s.png", std::string("\x89PNG\r\n\x1a\nPAYLOAD", 15), 0644).ok);
+    ToolEnv env;
+    env.workspace = home;
+    AgentOpts opts;
+    opts.model = resolveModel(defaultConfig(), "anthropic:claude-sonnet-5-6").value;
+    opts.tools = &env;
+    bool fail = false;
+    CacheScript script;
+    script.reply = [&](size_t n, const ChatRequest& req, ChatResponse& r) {
+        used(r, 30000, 29000);
+        r.text = req.stream ? "answer" : "summary";
+        if (fail && req.stream) r.error = "HTTP 400: no such parameter";
+        r.replay = json::Object{{"model", modelKey(opts.model)},
+            {"thinking", json::Array{json::Object{{"type", "thinking"}, {"signature", "sig" + std::to_string(n)}}}}};
+    };
+    opts.request = std::ref(script);
+    // Which answers still have their reasoning, oldest first.
+    auto kept = [](const Agent& a) {
+        std::string out;
+        for (const auto& m : a.messages()) if (m.role == "assistant") out += m.replay.has("thinking") ? '+' : '-';
+        return out;
+    };
+    // Old pictures leave the conversation in one go: what was thought after
+    // the first of them no longer fits, and the cache no longer matches.
+    Agent agent(opts);
+    CHECK(agent.runTurn("no picture").empty());
+    for (int turn = 0; turn < 5; ++turn) {
+        for (int i = 0; i < 3; ++i) CHECK(agent.attachImage(home + "/s.png").empty());
+        CHECK_EQ(kept(agent), std::string((size_t)turn + 1, '+'));
+        fail = turn == 4;
+        CHECK_EQ(agent.runTurn("look").empty(), !fail);
+    }
+    CHECK_EQ(kept(agent), std::string("+----"));
+    CHECK(agent.compactNow().empty());
+    CHECK_EQ(script.seen.back().messages.size(), (size_t)1);
+    fail = false;
+
+    // The log does not keep pictures the model looked at by itself, so after a
+    // restart they are missing. A summary may have replaced them by then (0),
+    // or stand before them (1).
+    for (int tail : {0, 1}) {
+        auto id = sessionCreate();
+        CHECK(id.ok);
+        auto log = [&](const std::string& type, const std::string& text, json::Value replay = {}) {
+            SessionEvent e{type, text, "", "", "", true};
+            e.replay = std::move(replay);
+            return sessionAppend(id.value, e).ok;
+        };
+        const json::Value thought = json::Object{{"model", modelKey(opts.model)},
+            {"thinking", json::Array{json::Object{{"type", "thinking"}, {"signature", "s"}}}}};
+        const std::string looked = "[harness] 1 image(s) you read, attached for visual inspection.";
+        CHECK(log("user", "first") && log("assistant", "one", thought) && log("user", looked) && log("assistant", "two", thought));
+        CHECK(log("user", "third") && log("assistant", "three", thought));
+        AgentOpts again = opts;
+        again.sessionId = id.value;
+        Agent before(again);
+        CHECK(before.restore(id.value).ok);
+        CHECK_EQ(kept(before), std::string("+--"));
+        CHECK(log("compact", "what happened", json::Object{{"cut", tail ? 2 : 4}, {"summary", "what happened"}}));
+        CHECK(log("user", "fourth") && log("assistant", "four", thought) && log("user", "fifth") && log("assistant", "five", thought));
+        Agent after(again);
+        CHECK(after.restore(id.value).ok);
+        CHECK_EQ(kept(after), std::string(tail ? "----" : "-++"));
     }
     rmRf(home);
     return "";

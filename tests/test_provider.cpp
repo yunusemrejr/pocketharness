@@ -390,6 +390,7 @@ TEST(provider_Claude_Traits_From_Model_Ids) {
              Case{"anthropic/claude-opus-4.7", true, true, false, false, false},
              Case{"us.anthropic.claude-opus-4-7-v1:0", true, true, false, false, false},
              Case{"claude-opus-5-v1:0", true, true, true, true, false},
+             Case{"claude-opus-5-preview-12", true, true, true, true, false},
              Case{"claude-sonnet-5", true, true, true, true, false},
              Case{"claude-fable-5", true, true, true, false, false},
              Case{"claude-fable-5-1", true, true, true, false, true},
@@ -477,6 +478,19 @@ TEST(provider_Cache_Marks_Move_Without_Rewriting_The_Prefix) {
             before = now;
         }
     }
+    return "";
+}
+
+TEST(provider_Cache_Marks_Skip_Blocks_That_Cannot_Carry_One) {
+    ChatRequest req;
+    req.model = claude("claude-sonnet-5-6");
+    ChatMessage thought{"assistant", "", {}, ""};
+    thought.replay = json::parse(R"({"model":")" + modelKey(req.model) + R"(","thinking":[{"type":"thinking","thinking":"hm","signature":"s"}]})").value;
+    req.messages = {{"user", "first", {}, ""}, thought, {"user", "", {}, ""}};
+    const auto messages = buildAnthropicBody(req).at("messages");
+    CHECK_EQ(messages.at(1).at("content").at(0).at("type").asStr(), std::string("thinking"));
+    CHECK_EQ(countMarks(messages.at(0)), (size_t)1);
+    CHECK_EQ(countMarks(messages), (size_t)1);
     return "";
 }
 
@@ -639,6 +653,8 @@ TEST(provider_List_Cost_Prices_Cache_Traffic) {
     u.cacheHit = 800000;
     u.cacheWrite = 100000;
     CHECK(std::fabs(listCost(o, u) - (0.1 * 4 + 0.8 * 1 + 0.1 * 5 + 2)) < 1e-9);  // estimated cache prices
+    o.cacheTtl = "1h";  // costs twice the input price to write
+    CHECK(std::fabs(listCost(o, u) - (0.1 * 4 + 0.8 * 1 + 0.1 * 8 + 2)) < 1e-9);
     o.cacheReadPrice = 0.2;
     o.cacheWritePrice = 8;
     CHECK(std::fabs(listCost(o, u) - (0.1 * 4 + 0.8 * 0.2 + 0.1 * 8 + 2)) < 1e-9);
@@ -669,6 +685,9 @@ TEST(provider_Usage_Denominators_And_Stream_Errors) {
     CHECK_EQ(retryDelayMs(999), 30000L);
     CHECK_EQ(retryAfterMs("HTTP/1.1 429\r\nRetry-After: 8\r\n"), 8000L);
     CHECK_EQ(retryAfterMs("Retry-After: 99999\r\n"), 60000L);
+    // Of several responses to one request, such as a proxy's, the last one counts.
+    CHECK_EQ(retryAfterMs("HTTP/1.1 503\r\nRetry-After: 8\r\n\r\nHTTP/1.1 429\r\n\r\n"), 0L);
+    CHECK_EQ(httpHeader("HTTP/1.1 200 Connected\r\nLocation: a\r\n\r\nHTTP/1.1 404\r\nServer: b\r\n\r\n", "location"), std::string());
     return "";
 }
 

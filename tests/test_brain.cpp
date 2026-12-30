@@ -464,6 +464,8 @@ TEST(provider_Codex_Body_And_Stream) {
     CHECK(b.at("input").size() == 3 && b.at("input").at((size_t)1).at("type").asStr() == "function_call");
     CHECK(b.at("input").at((size_t)2).at("output").asStr() == "out");
     CHECK(b.at("reasoning").at("effort").asStr() == "high" && b.at("prompt_cache_key").asStr() == "tag");
+    req.thinking = "max";  // one level more than it has
+    CHECK_EQ(buildCodexBody(req).at("reasoning").at("effort").asStr(), std::string("xhigh"));
     CodexStreamAcc acc;
     for (const char* ev : {R"({"type":"response.output_text.delta","delta":"Hel"})",
                            R"({"type":"response.output_text.delta","delta":"lo"})",
