@@ -280,7 +280,7 @@ class Agent {
     void recordOutcome(const std::string& scope, const std::string& reason, const std::string& detail);
     Result<ChatResponse> requestOnce(bool mayShorten = true);
     ChatRequest conversationRequest(const ResolvedModel& m) const;
-    void noteCache(const ChatRequest& req, const ChatResponse& r);
+    void noteCache(const ChatRequest& req, const ChatResponse& r, int64_t sentAt);
     std::string cheapestEffort(const ResolvedModel& m, const std::string& wanted) const;
     std::string summarizeInPlace();
     std::string effectiveThinking() const;

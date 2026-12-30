@@ -662,7 +662,7 @@ bool Agent::cacheIsWarm(const ResolvedModel& m, long minTokens) const {
     return cache_.model == m.spec && cache_.prompt >= minTokens && nowMs() - cache_.atMs < lifetime;
 }
 
-void Agent::noteCache(const ChatRequest& req, const ChatResponse& r) {
+void Agent::noteCache(const ChatRequest& req, const ChatResponse& r, int64_t sentAt) {
     // Some models file the cached prefix under the reasoning effort. Nobody
     // publishes a list, but it shows: change the level, and the conversation
     // that was stored a moment ago is gone. When that is the rule rather than
@@ -684,7 +684,7 @@ void Agent::noteCache(const ChatRequest& req, const ChatResponse& r) {
     cache_.maxTokens = req.maxTokens;
     cache_.prompt = r.inTokens;
     cache_.hit = r.cacheHit;
-    cache_.atMs = nowMs();
+    cache_.atMs = sentAt;  // providers count the lifetime from the start of a request
     cache_.levels[req.thinking] = {r.inTokens, cache_.atMs};
 }
 
@@ -835,7 +835,9 @@ Result<ChatResponse> Agent::requestOnce(bool mayShorten) {
     // One shared budget: escalation, fallback and recovery stop when it is spent.
     auto budgetLeft = [&](long needMs = 0) { return req.deadlineAtMs <= 0 || nowMs() + needMs + 2000 < req.deadlineAtMs; };
     auto blind = [&] { return std::find(blind_.begin(), blind_.end(), req.model.spec) != blind_.end(); };
+    int64_t sentAt = t0;
     auto send = [&] {
+        sentAt = nowMs();
         if (blind()) stripImages(req.messages);
         auto res = opts_.request(req, cb);
         if (!res.ok && isVisionRejection(res.error) && !blind() && stripImages(req.messages)) {
@@ -923,7 +925,7 @@ Result<ChatResponse> Agent::requestOnce(bool mayShorten) {
     }
     lastEstimate_ = estimateContext();
     if (!usageSeen) recordResponse(r.value, 0, used);
-    noteCache(req, r.value);
+    noteCache(req, r.value, sentAt);
     return r;
 }
 

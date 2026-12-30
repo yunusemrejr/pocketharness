@@ -258,6 +258,9 @@ void catalogApplyFrom(const Config& cfg, const std::vector<CatalogModel>& all, R
         fill(m.options.cacheReadPrice, c->cacheReadPrice);
         fill(m.options.cacheWritePrice, c->cacheWritePrice);
     }
+    // Anthropic charges a tenth of the input price or less for cached input.
+    if (m.options.cacheReadPrice < 0 && m.options.inPrice >= 0 && claudeTraits(m.model).claude)
+        m.options.cacheReadPrice = m.options.inPrice / 10;
     if (pinned) return;
     if (c && c->context > 0) { m.context = c->context; return; }
     // The catalog did not know this model, so ask the provider directly. That

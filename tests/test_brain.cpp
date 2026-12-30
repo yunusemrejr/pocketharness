@@ -337,6 +337,31 @@ TEST(catalog_Records_Mandatory_Reasoning_Floor) {
     return "";
 }
 
+TEST(catalog_Fills_In_What_The_Config_Leaves_Open) {
+    CatalogModel published;
+    published.provider = "gateway";
+    published.context = 200000;
+    published.inPrice = 2;
+    published.outPrice = 10;
+    ResolvedModel m;
+    m.provider.name = "gateway";
+    m.options.outPrice = 9;
+    auto applied = [&](const std::string& id) {
+        published.id = id;
+        ResolvedModel r = m;
+        r.model = id;
+        catalogApplyFrom(defaultConfig(), {published}, r);
+        return r;
+    };
+    const ResolvedModel plain = applied("some-model");
+    CHECK(plain.context == 200000 && plain.options.inPrice == 2 && plain.options.outPrice == 9);
+    CHECK(plain.options.cacheReadPrice == -1);
+    CHECK(std::fabs(applied("claude-sonnet-5-6").options.cacheReadPrice - 0.2) < 1e-9);  // known to be that cheap
+    published.cacheReadPrice = 0.1;
+    CHECK(applied("claude-sonnet-5-6").options.cacheReadPrice == 0.1);
+    return "";
+}
+
 TEST(config_Env_File_And_Roles) {
     std::string home = makeTempDir("pocket-env");
     HomeGuard hg(home);
