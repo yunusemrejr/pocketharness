@@ -1,15 +1,20 @@
 // PocketHarness tests - process capture/timeout/cancel.
 #include "mini.h"
 
+#include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 
+#include "../src/oversee.h"
 #include "../src/process.h"
 
 using namespace pocket;
@@ -293,6 +298,98 @@ TEST(process_Shutdown_Never_Signals_A_Recycled_Group_Number) {
     }
     CHECK(reaped && WIFSIGNALED(status));
     CHECK(processStartTime(-1) == 0 && processStartTime(0) == 0);
+    return "";
+}
+
+// The user cancels in the instant a tool starts: the child must not act on our
+// handler, which would stop this session's processes and delete its folder.
+static std::atomic<int> g_newbornSignal{0};
+static int g_handlerRan = -1;
+TEST(process_Newborn_Child_Never_Runs_Our_Handlers) {
+    pthread_atfork(nullptr, nullptr, [] { if (g_newbornSignal) raise(g_newbornSignal); });
+    int note[2];
+    CHECK(pipe2(note, O_CLOEXEC | O_NONBLOCK) == 0);
+    g_handlerRan = note[1];
+    SpawnOpts opts;
+    opts.exe = "/bin/sleep";
+    opts.argv = {"sleep", "5"};
+    opts.timeoutMs = 10000;
+    for (int sig : {SIGHUP, SIGTERM}) {
+        struct sigaction ours{}, before{};
+        ours.sa_handler = [](int) { (void)!write(g_handlerRan, "x", 1); };
+        sigaction(sig, &ours, &before);
+        g_newbornSignal = sig;
+        const auto result = spawn(opts);
+        g_newbornSignal = 0;
+        raise(sig);  // still handled here
+        sigaction(sig, &before, nullptr);
+        CHECK_EQ(result.termSig, sig);
+        char ran[8];
+        CHECK_EQ(read(note[0], ran, sizeof ran), ssize_t(1));
+    }
+    close(note[0]);
+    close(note[1]);
+    return "";
+}
+
+TEST(process_Child_Can_Be_Terminated_Whatever_We_Block) {
+    sigset_t blocked, before;
+    sigemptyset(&blocked);
+    for (int sig : {SIGTERM, SIGINT, SIGUSR1}) sigaddset(&blocked, sig);
+    pthread_sigmask(SIG_BLOCK, &blocked, &before);
+    SpawnOpts opts;
+    opts.exe = "/bin/grep";
+    opts.argv = {"grep", "SigBlk", "/proc/self/status"};
+    const auto result = spawn(opts);
+    sigset_t after;
+    pthread_sigmask(SIG_SETMASK, &before, &after);
+    CHECK(sigismember(&after, SIGTERM) && sigismember(&after, SIGUSR1) && !sigismember(&after, SIGHUP));
+    CHECK_EQ(result.out, "SigBlk:\t0000000000000200\n");  // SIGUSR1 alone
+    return "";
+}
+
+TEST(process_Scratch_Goes_With_Everything_In_It) {
+    const std::string base = makeTempDir("pocket-scratch"), kept = base + "/kept";
+    EnvGuard tmpdir("TMPDIR", base);
+    CHECK(ensureDir(kept, 0700).ok && atomicWriteFile(kept + "/file", "x").ok);
+    std::string path;
+    {
+        ScratchDir scratch("pocket-test");
+        path = scratch.path;
+        CHECK(startsWith(path, base + "/pocket-test-"));
+        // A module cache as Go leaves it: nobody may write in its folders.
+        const std::string modules = path + "/home/go/pkg/mod";
+        CHECK(ensureDir(modules, 0700).ok);
+        for (int i = 0; i < 300; ++i)
+            CHECK(atomicWriteFile(modules + "/file-with-a-rather-long-name-" + std::to_string(i), "x", 0400).ok);
+        CHECK(symlink(kept.c_str(), (modules + "/link").c_str()) == 0);
+        CHECK(chmod(modules.c_str(), 0500) == 0 && chmod((path + "/home/go/pkg").c_str(), 0500) == 0);
+    }
+    CHECK(!std::filesystem::exists(path));
+    CHECK(std::filesystem::exists(kept + "/file"));  // links are not followed
+    EnvGuard nowhere("TMPDIR", base + "/missing");
+    CHECK(ScratchDir("pocket-test").path.empty());
+    rmRf(base);
+    return "";
+}
+
+TEST(process_Fatal_Signal_Takes_Scratch_Along) {
+    const std::string base = makeTempDir("pocket-fatal");
+    EnvGuard tmpdir("TMPDIR", base);
+    const pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        ScratchDir outer("pocket-outer"), inner("pocket-inner");
+        if (!atomicWriteFile(outer.path + "/file", "x").ok || !atomicWriteFile(inner.path + "/file", "x").ok) _exit(1);
+        signal(SIGTERM, exitOnSignal);
+        raise(SIGTERM);
+        _exit(2);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+    CHECK(std::filesystem::is_empty(base));
+    rmRf(base);
     return "";
 }
 

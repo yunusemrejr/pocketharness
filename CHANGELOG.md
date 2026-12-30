@@ -93,6 +93,13 @@ provider entries, and less time spent between model and tool.
 - A new session no longer opens with up to a dozen notes about sessions in the
   same folder that ended long ago. It hears of those at work right now; a resumed
   one also learns which files others changed since it last looked.
+- Delete a session's folder under `/tmp` however the session ends: also when you
+  close the terminal, and when tools left read-only folders in it, as Go's module
+  cache does. It holds a copy of `pocket` and all that tools put in their home.
+  Older versions left many behind: `/tmp/pocket-*` can go while no session runs.
+- Under `nohup`, `pocket -p` and `-g` go on when the terminal closes.
+- Cancelling in the instant a tool starts no longer, now and then, stops the
+  session's background servers and garbles the terminal.
 - Resume with the same bytes after long command output in another encoding, which
   was cut at a different place and so missed the prompt cache.
 - Fix a rare crash while exiting: the disk watchdog could read a list that was
@@ -132,8 +139,8 @@ provider entries, and less time spent between model and tool.
 - Downloads do not overwrite your files, and no command replaces a pipe or device
   with a plain file. WAVs written to a pipe can be read, and files may be called
   `-clip.mp4`. The scene check reads SVG text as drawn and sees moving text,
-  `kit vcheck` accepts a title card on black, and rendering leaves no Chrome
-  folders behind.
+  `kit vcheck` accepts a title card on black, and no Chrome folders stay behind,
+  even when rendering or a screenshot is interrupted.
 
 **Earlier in this cycle**
 

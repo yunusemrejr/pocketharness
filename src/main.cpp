@@ -1,5 +1,4 @@
 // PocketHarness - entry point: CLI, privilege checks, workspace setup, modes.
-#include <ftw.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <locale.h>
@@ -36,13 +35,14 @@ namespace {
 std::atomic<bool> printCancel{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
 void cancelPrint(int) { printCancel.store(true); }
-// Any fatal exit (terminal closed, kill) takes this session's processes and,
-// when no other session uses it, the local model down with it.
-void onExitSignal(int sig) {
-    killSessionProcesses(300);
-    judgeShutdownOnSignal();
-    signal(sig, SIG_DFL);
-    raise(sig);
+// Under nohup, where SIGHUP is ignored from the start, pocket outlives its terminal.
+void onSignal(int sig, void (*handler)(int), struct sigaction* previous = nullptr) {
+    struct sigaction action{}, before{};
+    action.sa_handler = handler;
+    sigemptyset(&action.sa_mask);
+    sigaction(sig, &action, &before);
+    if (sig == SIGHUP && before.sa_handler == SIG_IGN) sigaction(sig, &before, nullptr);
+    if (previous) *previous = before;
 }
 
 int positiveOption(const std::string& text, int max) {
@@ -129,25 +129,6 @@ ParentState readParentState() {
 
 bool startsWithDash(const std::string& s) { return !s.empty() && s[0] == '-'; }
 
-int removeTmp(const char* path, const struct stat*, int type, struct FTW*) {
-    (void)type;
-    if (remove(path) != 0 && errno != ENOENT) return -1;
-    return 0;
-}
-
-// A private directory under $TMPDIR, removed with everything in it.
-struct Scratch {
-    std::string path;  // "" = could not be created
-    explicit Scratch(const std::string& name) {
-        const char* base = getenv("TMPDIR");
-        std::string dir = std::string(base && *base ? base : "/tmp") + "/" + name + "-XXXXXX";
-        if (mkdtemp(dir.data())) path = dir;
-    }
-    ~Scratch() { if (!path.empty()) nftw(path.c_str(), removeTmp, 16, FTW_DEPTH | FTW_PHYS); }
-    Scratch(const Scratch&) = delete;
-    Scratch& operator=(const Scratch&) = delete;
-};
-
 // What tool processes may read besides the workspace. Shell startup files are
 // intentionally not sourced: selected Node/Python toolchains stay usable
 // without granting access to the rest of the real HOME. passwd (rather than
@@ -167,13 +148,13 @@ int listMcp(const Config& cfg, const std::string& workspace, const std::string& 
         printf("no MCP servers configured (\"mcpServers\" in %s)\n", userConfigPath().c_str());
         return 0;
     }
-    Scratch scratch("pocket-mcp");
+    ScratchDir scratch("pocket-mcp");
     auto auth = authorityInit(workspace, toolReadRoots(cfg, workspace), cfg.allowWrite, unsafe);
     if (!auth.ok || scratch.path.empty()) {
         fprintf(stderr, "pocket: %s\n", auth.ok ? "cannot create a temp dir" : auth.error.c_str());
         return 1;
     }
-    signal(SIGINT, cancelPrint);
+    onSignal(SIGINT, cancelPrint);
     ToolEnv env;
     env.auth = &auth.value;
     env.cfg = &cfg;
@@ -230,6 +211,7 @@ int main(int argc, char** argv) {
     // Keep terminal Unicode behavior, but JSON/CSS and tool numeric arguments
     // always use a decimal point, regardless of the desktop's locale.
     setlocale(LC_NUMERIC, "C");
+    for (int sig : {SIGHUP, SIGINT, SIGTERM, SIGQUIT}) pocket::onSignal(sig, pocket::exitOnSignal);
     if (argc > 1 && std::string(argv[1]) == "kit") return pocket::kitMain(argc - 1, argv + 1);
     return pocket::pocketMain(argc, argv);
 }
@@ -571,7 +553,7 @@ int pocketMain(int argc, char** argv) {
     // No key material is ever staged here: this dir is child-visible, so it
     // may only hold non-secret staging. Provider header files live in a
     // per-request parent-only dir under the state dir (see provStaging).
-    Scratch scratch("pocket-" + sessionId);
+    ScratchDir scratch("pocket-" + sessionId);
     const std::string& sessionTmp = scratch.path;
     if (sessionTmp.empty()) {
         fprintf(stderr, "pocket: cannot create session temp dir\n");
@@ -718,12 +700,6 @@ int pocketMain(int argc, char** argv) {
     if (depth > 0 && getenv("TMPDIR")) ao.parentUsageDir = getenv("TMPDIR");
     Agent agent(ao);
     judgeWarm(cfg);  // registers as a local-LM user; warms only when needed
-    for (int sig : {SIGHUP, SIGTERM, SIGQUIT}) {
-        struct sigaction sa{};
-        sa.sa_handler = onExitSignal;
-        sigemptyset(&sa.sa_mask);
-        sigaction(sig, &sa, nullptr);
-    }
     if (resume) {
         auto r = agent.restore(sessionId);
         if (!r.ok) { fprintf(stderr, "pocket: cannot resume: %s\n", r.error.c_str()); return 1; }
@@ -749,13 +725,10 @@ int pocketMain(int argc, char** argv) {
         // --- non-interactive: stdout = streamed answer, stderr = activity ---
         if (!sysSrc.empty()) fprintf(stderr, "pocket: system prompt: %s\n", sysSrc.c_str());
         tools.askApproval = nullptr;  // fail closed (or --allow-destructive)
-        struct sigaction sa{}, oldInt{}, oldTerm{};
-        sa.sa_handler = cancelPrint;
-        sigemptyset(&sa.sa_mask);
-        sigaction(SIGINT, &sa, &oldInt);
-        sigaction(SIGTERM, &sa, &oldTerm);
-        struct sigaction oldHup{};
-        sigaction(SIGHUP, &sa, &oldHup);  // a closed terminal cancels cleanly too
+        struct sigaction oldInt{}, oldTerm{}, oldHup{};
+        onSignal(SIGINT, cancelPrint, &oldInt);
+        onSignal(SIGTERM, cancelPrint, &oldTerm);
+        onSignal(SIGHUP, cancelPrint, &oldHup);  // a closed terminal cancels cleanly too
         tools.cancel = &printCancel;
         agent.setCancel(&printCancel);
         bool errTty = isatty(STDERR_FILENO);

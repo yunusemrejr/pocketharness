@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -10,6 +11,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
 #include <sys/prctl.h>
@@ -241,6 +243,51 @@ void killSessionProcesses(long graceMs) {
     }
 }
 
+namespace {
+std::atomic<ScratchDir*> g_scratch{nullptr};  // the innermost one
+
+// System calls and a stack buffer only. False when something stayed.
+bool removeAt(int parent, const char* name) {
+    if (unlinkat(parent, name, 0) == 0) return true;
+    const int dir = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return false;
+    (void)!fchmod(dir, 0700);  // tools leave read-only folders, such as Go's module cache
+    bool gone = false;
+    for (bool progress = true; progress && !gone;) {
+        progress = false;
+        lseek(dir, 0, SEEK_SET);
+        alignas(dirent64) char buf[2048];
+        for (long n; (n = syscall(SYS_getdents64, dir, buf, sizeof buf)) > 0;)
+            for (long at = 0; at < n;) {
+                const auto* entry = reinterpret_cast<const dirent64*>(buf + at);
+                at += entry->d_reclen;
+                if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0)
+                    progress |= removeAt(dir, entry->d_name);
+            }
+        gone = unlinkat(parent, name, AT_REMOVEDIR) == 0;
+    }
+    close(dir);
+    return gone;
+}
+}  // namespace
+
+ScratchDir::ScratchDir(const std::string& name) : outer(g_scratch) {
+    const char* base = getenv("TMPDIR");
+    std::string dir = std::string(base && *base ? base : "/tmp") + "/" + name + "-XXXXXX";
+    if (mkdtemp(dir.data())) path = std::move(dir);
+    g_scratch = this;
+}
+
+ScratchDir::~ScratchDir() {
+    if (!path.empty()) removeAt(AT_FDCWD, path.c_str());
+    g_scratch = outer;
+}
+
+void removeScratch() {
+    for (const ScratchDir* s = g_scratch; s; s = s->outer)
+        if (!s->path.empty()) removeAt(AT_FDCWD, s->path.c_str());
+}
+
 std::string whichExe(const std::string& name, const std::string& workdir,
                      const std::vector<std::string>& env) {
     if (name.find('/') != std::string::npos) return name;
@@ -310,8 +357,15 @@ SpawnResult spawn(const SpawnOpts& opts) {
     fcntl(pout[0], F_SETFL, O_NONBLOCK);
     fcntl(perr[0], F_SETFL, O_NONBLOCK);
 
+    // A child starts with our handlers. A cancellation that reached it before it
+    // dropped them made it stop this session's processes in our name, so signals
+    // wait until then.
+    sigset_t all, mask;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &mask);
     pid_t spawningPid = getpid();
     pid_t pid = fork();
+    if (pid != 0) pthread_sigmask(SIG_SETMASK, &mask, nullptr);
     if (pid < 0) {
         r.error = "fork failed";
         close(pin[0]);
@@ -324,21 +378,19 @@ SpawnResult spawn(const SpawnOpts& opts) {
     }
     if (pid == 0) {
         // ---- child ----
-        // A recursive harness must see termination before exec, too. Do not
-        // inherit the parent's handler (which only sets its private flag), or
-        // a blocked/ignored signal. Parent death closes the fork/prctl race.
-        struct sigaction action{};
+        // A recursive harness must see termination before exec, too, even where
+        // we block or ignore it. Other signals that we ignore stay ignored
+        // (nohup). Parent death closes the fork/prctl race.
+        struct sigaction action{}, ours{};
         action.sa_handler = SIG_DFL;
         sigemptyset(&action.sa_mask);
-        sigaction(SIGTERM, &action, nullptr);
-        sigaction(SIGINT, &action, nullptr);
-        sigaction(SIGPIPE, &action, nullptr);
-        sigset_t unblocked;
-        sigemptyset(&unblocked);
-        sigaddset(&unblocked, SIGTERM);
-        sigaddset(&unblocked, SIGINT);
-        sigaddset(&unblocked, SIGPIPE);
-        sigprocmask(SIG_UNBLOCK, &unblocked, nullptr);
+        for (int sig : {SIGHUP, SIGQUIT, SIGTSTP, SIGWINCH})
+            if (sigaction(sig, nullptr, &ours) == 0 && ours.sa_handler != SIG_IGN) sigaction(sig, &action, nullptr);
+        for (int sig : {SIGTERM, SIGINT, SIGPIPE}) {
+            sigaction(sig, &action, nullptr);
+            sigdelset(&mask, sig);
+        }
+        sigprocmask(SIG_SETMASK, &mask, nullptr);
         if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != spawningPid) _exit(125);
         dup2(pin[0], STDIN_FILENO);
         dup2(pout[1], STDOUT_FILENO);

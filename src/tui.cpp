@@ -92,12 +92,7 @@ void releaseScreen() {
 void onFatalSignal(int sig) {
     releaseScreen();
     if (g_term) g_term->leave();
-    // Closing the terminal (SIGHUP) must not orphan tool processes or a
-    // local model nobody else uses.
-    killSessionProcesses(300);
-    judgeShutdownOnSignal();
-    signal(sig, SIG_DFL);
-    raise(sig);
+    exitOnSignal(sig);
 }
 volatile sig_atomic_t g_winch = 0;
 void onWinch(int) { g_winch = 1; }
@@ -117,14 +112,13 @@ void onTstp(int) {
 // Line mode has no in-band Ctrl-C handling, so the default action kills the
 // process mid-turn: no usage flush, no child cleanup, and a session file left
 // claiming to be active. The first interrupt asks for a graceful cancel and
-// lets the turn unwind; a second restores the default so a wedged turn can
-// still be escaped by hand.
+// lets the turn unwind; a second ends pocket, so a wedged turn can still be
+// escaped by hand.
 std::atomic<bool>* g_lineCancel = nullptr;
 void onLineInterrupt(int sig) {
     int saved = errno;
     if (g_lineCancel && !g_lineCancel->exchange(true)) { errno = saved; return; }
-    signal(sig, SIG_DFL);
-    raise(sig);
+    exitOnSignal(sig);
 }
 
 struct SignalGuard {

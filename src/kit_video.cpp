@@ -71,14 +71,9 @@ struct Child {
     void join() { if (worker.joinable()) worker.join(); }
     ~Child() { cancel.store(true); join(); }
 };
-struct Temp {
+struct TempFile {
     std::string path;
-    bool directory = false;
-    ~Temp() {
-        if (path.empty()) return;
-        if (directory) { std::error_code ec; std::filesystem::remove_all(path, ec); }
-        else unlink(path.c_str());
-    }
+    ~TempFile() { if (!path.empty()) unlink(path.c_str()); }
 };
 
 bool number(const std::string& s, double& value) {
@@ -415,12 +410,9 @@ std::string render(const std::vector<std::string>& args, bool still) {
 
     Signals signals;
     int64_t deadline = nowMs() + (int64_t)(timeout * 1000);
-    Temp profile, staged;
-    profile.directory = true;
-    std::string temp = (getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
-    std::string profileTemplate = temp + "/pocket-render-XXXXXX";
-    if (!mkdtemp(profileTemplate.data())) return "cannot create private browser profile";
-    profile.path = profileTemplate;
+    ScratchDir profile("pocket-render");
+    if (profile.path.empty()) return "cannot create private browser profile";
+    TempFile staged;
     std::string outputTemplate = destination.string() + ".pocket-XXXXXX";
     Fd output;
     int created = mkstemp(outputTemplate.data());
@@ -445,12 +437,7 @@ std::string render(const std::vector<std::string>& args, bool still) {
     browserOpts.timeoutMs = (long)(timeout * 1000);
     browserOpts.outLimit = 8192;
     browserOpts.terminateGraceMs = 100;
-    // Chromium leaves a socket behind in its temporary folder when it is stopped.
-    // In the profile it goes away with it, as long as its path fits an address.
-    if (profile.path.size() + sizeof "/org.chromium.Chromium.XXXXXX/SingletonSocket" <= sizeof(sockaddr_un::sun_path)) {
-        for (char** e = environ; *e; ++e) if (strncmp(*e, "TMPDIR=", 7)) browserOpts.env.push_back(*e);
-        browserOpts.env.push_back("TMPDIR=" + profile.path);
-    }
+    browserOpts.env = chromeEnv(profile.path);
     int commandFd = commands.read.fd, responseFd = responses.write.fd;
     browserOpts.childSetup = [=] { if (dup2(commandFd, 3) < 0 || dup2(responseFd, 4) < 0) _exit(125); };
     browser.start(std::move(browserOpts));
@@ -633,11 +620,8 @@ std::string render(const std::vector<std::string>& args, bool still) {
     }
     if (sheet) {
         // Tile the captured moments into one image, numbered 1..N in --times order.
-        Temp dir;
-        dir.directory = true;
-        std::string tmpl = temp + "/pocket-sheet-XXXXXX";
-        if (!mkdtemp(tmpl.data())) return "cannot create contact sheet directory";
-        dir.path = tmpl;
+        ScratchDir dir("pocket-sheet");
+        if (dir.path.empty()) return "cannot create contact sheet directory";
         for (size_t i = 0; i < sheetPngs.size(); ++i) {
             char name[32];
             snprintf(name, sizeof name, "/f%02zu.png", i + 1);
@@ -706,6 +690,14 @@ int runRender(const std::vector<std::string>& args, bool still) {
     return interrupted ? 130 : 1;
 }
 }  // namespace
+std::vector<std::string> chromeEnv(const std::string& folder) {
+    std::vector<std::string> env;
+    if (folder.size() + sizeof "/org.chromium.Chromium.XXXXXX/SingletonSocket" > sizeof(sockaddr_un::sun_path)) return env;
+    for (char** e = environ; *e; ++e) if (strncmp(*e, "TMPDIR=", 7)) env.push_back(*e);
+    env.push_back("TMPDIR=" + folder);
+    return env;
+}
+
 int kitVideo(const std::vector<std::string>& args) { return runRender(args, false); }
 int kitFrame(const std::vector<std::string>& args) { return runRender(args, true); }
 namespace {

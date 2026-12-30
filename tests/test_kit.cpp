@@ -410,7 +410,8 @@ TEST(kit_Screenshot_Requires_Fresh_Output_And_Private_Profile) {
     const std::string log = scratch.path + "/profiles";
     EnvGuard captureLog("POCKET_KIT_CAPTURE_LOG", log), sourcePng("POCKET_KIT_PNG", scratch.path + "/input.png");
     CHECK(atomicWriteFile(scratch.path + "/input.png", pngHeader(320, 240)).ok);
-    const std::string prefix = "#!/bin/sh\nfor arg do\n case \"$arg\" in\n --user-data-dir=*) /bin/mkdir -p \"${arg#*=}\"; printf '%s\\n' \"${arg#*=}\" >> \"$POCKET_KIT_CAPTURE_LOG\";;\n --screenshot=*) output=${arg#*=};;\n esac\ndone\n";
+    // Like Chromium, it leaves something in its temporary folder when it is stopped.
+    const std::string prefix = "#!/bin/sh\n/bin/mkdir \"$TMPDIR/org.chromium.left\"\nfor arg do\n case \"$arg\" in\n --user-data-dir=*) /bin/mkdir -p \"${arg#*=}\"; printf '%s\\n' \"${arg#*=}\" >> \"$POCKET_KIT_CAPTURE_LOG\";;\n --screenshot=*) output=${arg#*=};;\n esac\ndone\n";
     CHECK(atomicWriteFile(browser, prefix + "exit 0\n", 0700).ok);
     CHECK(atomicWriteFile(output, "old screenshot").ok);
     auto missing = kitCall({"shot", "about:blank", output, "320x240"});
@@ -425,6 +426,7 @@ TEST(kit_Screenshot_Requires_Fresh_Output_And_Private_Profile) {
     auto lines = splitLines(trim(profiles.value));
     CHECK(lines.size() == 3 && lines[0] != lines[1] && lines[1] != lines[2]);
     for (const auto& profile : lines) CHECK(access(profile.c_str(), F_OK) != 0);
+    CHECK(access((scratch.path + "/org.chromium.left").c_str(), F_OK) != 0);
     CHECK(atomicWriteFile(browser, prefix + "exit 7\n", 0700).ok);
     CHECK(kitCall({"shot", "about:blank", output, "320x240"}).code != 0);
     return "";

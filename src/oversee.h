@@ -78,7 +78,10 @@ void judgeWarm(const Config& cfg);
 // Leave the shared local llama-server: it is stopped only when no other
 // live PocketHarness session still uses it (per-port users lock).
 void judgeShutdown();
-void judgeShutdownOnSignal();  // async-signal-safe variant for fatal signals
+// Handler for fatal signals (terminal closed, kill): takes this session's
+// processes, its folders and, when no other session uses it, the local model
+// down, then dies of the signal.
+void exitOnSignal(int sig);
 
 // P(yes) from a llama.cpp /completion body with n_probs (top_logprobs or
 // probs shapes); -1 when yes/no are absent. Pure, unit-tested.

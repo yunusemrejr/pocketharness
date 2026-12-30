@@ -229,6 +229,7 @@ Weak and strong models get the same standards, enforced by the harness:
    review always on. `/goal` or `/goal status` shows the saved goal;
    `/goal pause`, `/goal resume`, and `/goal clear` control it. Esc pauses without
    deleting progress. A follow-up to a paused goal resumes it with that input.
+   Under `nohup`, `pocket -g` goes on after its terminal is closed.
    Goals survive session restart: `pocket --resume` restores them paused until
    you submit a follow-up or use `/goal resume`.
    Outstanding verification and changed paths survive restart too; an audit
@@ -1065,7 +1066,8 @@ and provider keys stay out of the model environment.
 ### Known limitations (honest)
 
 - `/tmp` is shared RW by design (toolchains need it); treat it as untrusted
-  scratch, not a secret store (`TMPDIR` points at the private session dir).
+  scratch, not a secret store (`TMPDIR` points at the private session dir,
+  which is deleted when the session ends).
 - Without Landlock/seccomp (old kernels, exotic sandboxes), `bash`
   containment degrades to guard + env + cwd; `/security` and startup notes
   always show what is actually enforced.

@@ -87,6 +87,18 @@ struct SpawnResult {
 // background servers included): TERM, up to graceMs, then KILL. Uses only
 // async-signal-safe calls, so fatal-signal handlers may call it.
 void killSessionProcesses(long graceMs = 1000);
+// A private folder under $TMPDIR, deleted with everything in it when the object
+// goes. Only the main thread makes them, so they go in reverse order.
+struct ScratchDir {
+    std::string path;  // "" = could not be created
+    ScratchDir* const outer;
+    explicit ScratchDir(const std::string& name);
+    ~ScratchDir();
+    ScratchDir(const ScratchDir&) = delete;
+    ScratchDir& operator=(const ScratchDir&) = delete;
+};
+// Delete them all now, for fatal-signal handlers. Async-signal-safe.
+void removeScratch();
 // Session-wide backstop for background groups that outlive their tool call:
 // while any tracked group lives, poll `paths` and stop every session group
 // when free space is below reserveBytes and still falling fast. Idempotent;

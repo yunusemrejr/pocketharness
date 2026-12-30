@@ -666,7 +666,13 @@ void judgeWarm(const Config& cfg) {
     if (lease.fd >= 0) ensureLocalServer(cfg, nowMs(), nullptr);  // past deadline: spawn only
 }
 
-void judgeShutdownOnSignal() { releaseLocalServer(); }
+void exitOnSignal(int sig) {
+    killSessionProcesses(300);
+    releaseLocalServer();
+    removeScratch();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
 
 void judgeShutdown() {
     std::lock_guard<std::timed_mutex> lk(g_localMu);

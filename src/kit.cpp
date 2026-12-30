@@ -40,10 +40,11 @@ int fail(const std::string& msg) {
     return 1;
 }
 
-SpawnResult run(std::vector<std::string> argv, long timeoutMs, size_t limit = 8 << 20) {
+SpawnResult run(std::vector<std::string> argv, long timeoutMs, size_t limit = 8 << 20, std::vector<std::string> env = {}) {
     SpawnOpts o;
     o.exe = argv[0];
     o.argv = std::move(argv);
+    o.env = std::move(env);
     o.timeoutMs = timeoutMs;
     o.outLimit = limit;
     return spawn(o);
@@ -424,21 +425,6 @@ std::string chromeExe() {
     return "";
 }
 
-struct ChromeScratch {
-    std::string path;
-    ChromeScratch() {
-        const char* td = getenv("TMPDIR");
-        std::string pattern = std::string(td && *td ? td : "/tmp") + "/pocket-chrome-XXXXXX";
-        std::vector<char> data(pattern.begin(), pattern.end());
-        data.push_back('\0');
-        if (mkdtemp(data.data())) path = data.data();
-    }
-    ~ChromeScratch() {
-        std::error_code ec;
-        if (!path.empty()) std::filesystem::remove_all(path, ec);
-    }
-};
-
 std::vector<std::string> chromeArgs(const std::string& exe, const std::string& profile) {
     // Inside the harness Chrome inherits Landlock+seccomp confinement.
     return {exe, "--headless=new", "--disable-gpu", "--no-sandbox", "--hide-scrollbars",
@@ -575,7 +561,7 @@ int kitShot(std::vector<std::string> a, bool dom) {
         return fail("size must be WIDTHxHEIGHT, 1..8192 per dimension and at most 32 million pixels");
     std::string exe = chromeExe();
     if (exe.empty()) return fail("no Chrome/Chromium on PATH");
-    ChromeScratch scratch;
+    ScratchDir scratch("pocket-chrome");
     if (scratch.path.empty()) return fail("cannot create private Chrome directory");
     auto args = chromeArgs(exe, scratch.path + "/profile");
     const std::string output = scratch.path + "/frame.png";
@@ -585,7 +571,7 @@ int kitShot(std::vector<std::string> a, bool dom) {
         args.push_back("--screenshot=" + output);
     }
     args.push_back(a[0]);
-    SpawnResult r = run(args, 60000, 16 << 20);
+    SpawnResult r = run(args, 60000, 16 << 20, chromeEnv(scratch.path));
     if (!r.ok || r.exitCode != 0 || r.truncated)
         return fail("chrome failed: " + (r.truncated ? std::string("output limit exceeded") : trim((r.err + r.error).substr(0, 400))));
     if (dom) {

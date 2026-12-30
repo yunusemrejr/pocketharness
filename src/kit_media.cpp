@@ -254,15 +254,14 @@ int say(const std::vector<std::string>& a) {
             for (auto& u : s) l += (l.empty() ? "" : " ") + u.spoken;
             lines.push_back(l);
         }
-    std::string tmpl = (getenv("TMPDIR") && *getenv("TMPDIR") ? std::string(getenv("TMPDIR")) : "/tmp") + "/pocket-say-XXXXXX";
-    if (!mkdtemp(tmpl.data())) return fail("cannot create a temporary directory");
-    struct Cleanup { std::string d; ~Cleanup() { std::error_code e; fs::remove_all(d, e); } } cleanup{tmpl};
+    ScratchDir scratch("pocket-say");
+    if (scratch.path.empty()) return fail("cannot create a temporary directory");
     int64_t started = nowMs();
     std::vector<std::string> files;
     if (voice.piper) {
         SpawnOpts o;
         o.exe = voice.exe;
-        o.argv = {voice.exe, "--model", voice.model, "--output_dir", tmpl, "--length_scale", std::to_string(1.0 / speed),
+        o.argv = {voice.exe, "--model", voice.model, "--output_dir", scratch.path, "--length_scale", std::to_string(1.0 / speed),
                   "--sentence_silence", "0"};
         for (auto& l : lines) o.stdinData += l + "\n";
         o.workdir = fs::path(voice.exe).parent_path().string();
@@ -276,11 +275,11 @@ int say(const std::vector<std::string>& a) {
         o.childSetup = [some] { sched_setaffinity(0, sizeof some, &some); setpriority(PRIO_PROCESS, 0, 8); };
         SpawnResult r = spawn(o);
         if (!r.ok || r.exitCode != 0) return fail("Piper failed: " + trim(r.err.substr(std::max<size_t>(r.err.size(), 400) - 400)));
-        for (auto& e : fs::directory_iterator(tmpl)) if (e.path().extension() == ".wav") files.push_back(e.path().string());
+        for (auto& e : fs::directory_iterator(scratch.path)) if (e.path().extension() == ".wav") files.push_back(e.path().string());
         std::sort(files.begin(), files.end());
     } else {
         for (size_t i = 0; i < lines.size(); ++i) {
-            std::string f = tmpl + "/" + std::to_string(1000 + i) + ".wav";
+            std::string f = scratch.path + "/" + std::to_string(1000 + i) + ".wav";
             SpawnResult r = run({voice.exe, "-v", "en-us", "-s", std::to_string(int(165 * speed)), "-w", f, lines[i]}, 60000, 1 << 16);
             if (!r.ok || r.exitCode != 0) return fail("espeak failed: " + trim(r.err.substr(0, 200)));
             files.push_back(f);

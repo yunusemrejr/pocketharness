@@ -3,7 +3,10 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <thread>
 #include <cmath>
 #include <filesystem>
@@ -13,6 +16,7 @@
 #include "../src/process.h"
 #include "../src/session.h"
 #include "../src/skills.h"
+#include "local_server.h"
 
 using namespace pocket;
 using namespace pocket::test;
@@ -458,5 +462,88 @@ done
     CHECK(typo.exitCode == 1 && typo.err.find("did you mean \"good\"?") != std::string::npos);
     CHECK(!std::filesystem::exists(sessionDir()));
     rmRf(home);
+    return "";
+}
+
+// The session's folder holds a copy of pocket and whatever tools put there.
+TEST(cli_Ended_From_Outside_Leaves_No_Session_Folder) {
+    const std::string dir = makeTempDir("pocket-hangup"), workspace = dir + "/workspace", scratch = dir + "/tmp";
+    HomeGuard hg(dir);
+    EnvGuard tmpdir("TMPDIR", scratch), term("TERM", "xterm");
+    CHECK(ensureDir(workspace, 0700).ok && ensureDir(scratch, 0700).ok && ensureDir(userConfigDir(), 0700).ok);
+    CHECK(atomicWriteFile(userConfigPath(), R"({"providers":{"local":{"base_url":"http://127.0.0.1:9/v1"}},
+        "default_model":"local:model","jev":false})").ok);
+    for (const std::string how : {"terminal closed", "killed", "killed at once"}) {
+        const int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+        CHECK(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
+        const std::string slave = ptsname(master);
+        const pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            setsid();
+            const int tty = open(slave.c_str(), O_RDWR);  // now its controlling terminal
+            for (int fd : {0, 1, 2}) dup2(tty, fd);
+            execl("./pocket", "pocket", "--allow-root", workspace.c_str(), (char*)nullptr);
+            _exit(127);
+        }
+        std::string screen;
+        for (int i = 0; i < 10000; ++i) {
+            char buf[4096];
+            pollfd ready{master, POLLIN, 0};
+            const ssize_t n = poll(&ready, 1, 1) > 0 ? read(master, buf, sizeof buf) : 0;
+            if (n > 0) screen.append(buf, (size_t)n);
+            if (how == "killed at once" ? !std::filesystem::is_empty(scratch) : screen.find("\033[?2004h") != std::string::npos) break;
+        }
+        const bool started = !std::filesystem::is_empty(scratch);
+        const int sig = how == "terminal closed" ? SIGHUP : SIGTERM;
+        if (sig == SIGTERM) kill(pid, SIGTERM);
+        else close(master);  // the kernel sends SIGHUP
+        int status = 0;
+        pid_t gone = 0;
+        for (int i = 0; i < 400 && gone == 0; ++i) {
+            gone = waitpid(pid, &status, WNOHANG);
+            if (gone == 0) usleep(25000);
+        }
+        if (gone == 0) { kill(pid, SIGKILL); waitpid(pid, &status, 0); }
+        if (sig == SIGTERM) close(master);
+        CHECK(started && gone == pid);
+        CHECK(WIFSIGNALED(status) && WTERMSIG(status) == sig);
+        CHECK(std::filesystem::is_empty(scratch));
+    }
+    rmRf(dir);
+    return "";
+}
+
+TEST(cli_Outlives_Its_Terminal_Under_Nohup) {
+    const std::string dir = makeTempDir("pocket-nohup"), workspace = dir + "/workspace";
+    HomeGuard hg(dir);
+    CHECK(ensureDir(workspace, 0700).ok && ensureDir(userConfigDir(), 0700).ok);
+    auto* pid = (pid_t*)mmap(nullptr, sizeof(pid_t), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(pid != MAP_FAILED);
+    for (bool nohup : {true, false}) {
+        LocalServer server(9, [&](size_t, const std::string& request) {
+            if (!startsWith(request, "POST")) return http("", 404);  // no list of models here
+            kill(*pid, SIGHUP);  // the terminal goes while the model thinks
+            usleep(300000);
+            return http("data: {\"choices\":[{\"delta\":{\"content\":\"still here\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        });
+        CHECK(atomicWriteFile(userConfigPath(), json::stringify(json::Object{
+            {"providers", json::Object{{"local", json::Object{{"base_url", server.url}}}}},
+            {"default_model", "local:model"}, {"autonomy", false}, {"review", false}, {"jev", false}})).ok);
+        SpawnOpts opts;
+        opts.exe = "./pocket";
+        opts.argv = {opts.exe, "--allow-root", workspace, "-p", "Say something"};
+        opts.timeoutMs = 15000;
+        opts.childSetup = [&] {
+            *pid = getpid();
+            signal(SIGHUP, nohup ? SIG_IGN : SIG_DFL);
+        };
+        const auto result = spawn(opts);
+        server.stop();
+        CHECK_EQ(result.exitCode, nohup ? 0 : 130);
+        CHECK_EQ(result.out.find("still here") != std::string::npos, nohup);
+    }
+    munmap(pid, sizeof(pid_t));
+    rmRf(dir);
     return "";
 }
