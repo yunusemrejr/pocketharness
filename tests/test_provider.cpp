@@ -531,6 +531,31 @@ TEST(provider_Cache_Marks_Only_Where_They_Are_Understood) {
     return "";
 }
 
+TEST(provider_One_Off_Prompts_Are_Not_Stored_Where_That_Costs) {
+    ChatRequest req;
+    req.messages = {{"user", "review this", {}, ""}};
+    auto refuses = [&](const std::string& model, bool oneOff, double write = 2.5, const std::string& provider = "openrouter") {
+        req.model = claude(model, provider);
+        req.model.options.inPrice = 2;
+        req.model.options.cacheWritePrice = write;
+        req.reusePrefix = !oneOff;
+        return buildOpenAiBody(req).at("prompt_cache_options").at("mode").asStr() == "explicit";
+    };
+    CHECK(refuses("openai/gpt-6.2-sol", true) && refuses("~openai/gpt-sol-latest", true));
+    CHECK(!refuses("openai/gpt-6.2-sol", false));    // the conversation is read again
+    CHECK(!refuses("openai/gpt-5.5", true, -1));     // stores for free
+    CHECK(!refuses("qwen/qwen4-max", true) && !refuses("anthropic/claude-opus-5.6", true));  // store only what is marked
+    CHECK(!refuses("openai/gpt-6.2-sol", true, 2.5, "groq"));  // nobody documents it there
+    CHECK(effortKeysCache(claude("~openai/gpt-sol-latest", "openrouter")) && effortKeysCache(claude("openai/gpt-oss-120b", "groq")));
+    CHECK(!effortKeysCache(claude("z-ai/glm-5.3", "openrouter")));
+    req.model = claude("openai/gpt-6.2-sol", "openrouter");
+    req.model.options.inPrice = 2;
+    req.model.options.cacheWritePrice = 2.5;
+    req.model.options.promptCache = false;  // no caching hints at all
+    CHECK(!buildOpenAiBody(req).has("prompt_cache_options"));
+    return "";
+}
+
 TEST(provider_Session_Pin_Uses_What_The_Host_Documents) {
     ChatRequest req;
     req.messages = {{"user", "hi", {}, ""}};

@@ -815,7 +815,9 @@ PocketHarness keeps prompt prefixes stable by design:
   end of the conversation and the end of the previous request: every
   Anthropic-protocol provider, and Claude and Qwen through OpenRouter. The others
   cache unasked and get no markers. One-off prompts (briefs, audits, reviews) are
-  never marked, since a cache entry nobody reads costs extra.
+  never marked, since a cache entry nobody reads costs extra. OpenAI's newer models
+  store every prompt and charge for it, so through OpenRouter pocket asks them to
+  leave these out.
 - Requests of a session are pinned to the machine that holds its cache, the way
   each host documents: `session_id` (OpenRouter), `prompt_cache_key` (OpenAI,
   Moonshot, Kimi, Fireworks), `x-grok-conv-id` (xAI), `x-session-affinity`

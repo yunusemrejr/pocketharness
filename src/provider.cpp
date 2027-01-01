@@ -53,6 +53,13 @@ bool signsToolCalls(const ResolvedModel& m) {
     return urlHostIs(m.provider.baseUrl, "googleapis.com") && toLower(m.model).find("gemini") != std::string::npos;
 }
 
+// OpenRouter's names for OpenAI models. "~openai/gpt-sol-latest" stands for
+// the newest of its series.
+bool fromOpenAi(const std::string& model) {
+    const std::string id = toLower(model);
+    return startsWith(id, "openai/") || startsWith(id, "~openai/");
+}
+
 // The reply budget, within what the model can produce at all.
 long outputBudget(const ChatRequest& req) {
     const long most = req.model.options.maxOutput;
@@ -330,8 +337,7 @@ bool effortKeysCache(const ResolvedModel& m) {
     // Documented: Claude keys its message cache on thinking and effort, OpenAI
     // renders the effort into the prompt, and so does the open gpt-oss format.
     if (claudeTraits(m.model).claude || m.provider.protocol == "codex" || isOpenAi(m.provider)) return true;
-    std::string id = toLower(m.model);
-    if (startsWith(id, "openai/") || id.find("gpt-oss") != std::string::npos) return true;
+    if (fromOpenAi(m.model) || toLower(m.model).find("gpt-oss") != std::string::npos) return true;
     for (const auto& q : brainQuirks(modelKey(m)))
         if (q == "effort_keys_cache") return true;
     return false;
@@ -443,6 +449,10 @@ json::Value buildOpenAiBody(const ChatRequest& req, bool withSystem) {
     // OpenRouter provider routing, e.g. model "hy4-preview@deepinfra".
     if (!req.model.routing.empty() && req.model.routing != "auto" && openRouter)
         b["provider"] = json::Object{{"order", json::Array{req.model.routing}}, {"allow_fallbacks", false}};
+    // OpenAI's models since GPT-5.6 store every prompt unasked and charge a
+    // quarter extra for it. Nothing is stored without marks in this mode.
+    if (openRouter && fromOpenAi(req.model.model) && opt.promptCache && !req.reusePrefix && opt.cacheWritePrice > opt.inPrice)
+        b["prompt_cache_options"] = json::Object{{"mode", "explicit"}};
     return finishBody(std::move(b), req);
 }
 

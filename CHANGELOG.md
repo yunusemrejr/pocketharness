@@ -37,7 +37,8 @@ provider entries, and less time spent between model and tool.
   reasoning, on endpoints that file their cache by reasoning level.
 - Pin sessions the way each host documents (OpenRouter, OpenAI, Moonshot, Kimi,
   Fireworks, xAI, Cloudflare), support `cache_ttl: "1h"`, and leave one-off
-  prompts out of the cache.
+  prompts out of the cache, also with OpenAI's newer models on OpenRouter, which
+  charge a quarter extra for storing them unasked.
 - Price cache reads and writes separately. Without a published price, Claude's
   cached input counts what Anthropic charges for that model, a tenth of the input
   price or less; it used to count a quarter.

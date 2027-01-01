@@ -37,8 +37,9 @@ Baseline: `b4824a7`. Both versions ran the
 | | four compactions | 86.2% | 91.3% | −8% |
 
 Cost uses one set of relative prices for all rows: input 1, cached input 0.1,
-storing 1.25 where it is charged, output 5, with an assumed 150, 400 or 900
-reasoning tokens per request at low, medium or high effort.
+storing 1.25 for Claude, output 5, with an assumed 150, 400 or 900 reasoning
+tokens per request at low, medium or high effort. OpenAI's models since GPT-5.6
+charge for storing too, which these figures leave out.
 
 This shows what the requests make possible. It is not a measurement of any
 provider: a real cache expires, is spread over machines and has other prices.
@@ -61,6 +62,9 @@ prefix does not go unnoticed.
   cached conversation, unless a `fast` role is assigned.
 - Where the cache is filed by reasoning level, adaptive thinking lowers the level
   only when the reasoning it saves is worth reading the conversation again.
+- OpenAI's models since GPT-5.6 store every prompt and charge 1.25 times the input
+  price for it. Prompts that are sent only once, such as reviews and summaries, now
+  ask OpenRouter not to store them.
 
 ## Your own sessions
 
