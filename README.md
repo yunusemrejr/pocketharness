@@ -759,7 +759,7 @@ sessions or child environments. PocketHarness ships no TLS/HTTP stack of its own
 Behind a proxy, set what `curl` itself understands: `HTTPS_PROXY`, `NO_PROXY`, and
 `SSL_CERT_FILE`, `SSL_CERT_DIR` or `CURL_CA_BUNDLE` for a certificate of its own.
 The model's own commands see these only when `expose_env` names them, and the
-certificate only when `allow_read` does.
+certificate only when `allow_read` names its folder, so give it one of its own.
 
 Failed requests retry with backoff instead of failing the turn: transport
 errors and HTTP 429/5xx are retried up to 4 attempts (1s/2s/4s cooldowns,
