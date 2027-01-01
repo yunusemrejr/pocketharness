@@ -688,7 +688,7 @@ About a model (in `models`, or in `providers` as defaults for all of theirs):
 | `prompt_cache` | `false` turns caching hints off. `"explicit"` sends `cache_control` markers to a gateway pocket does not recognize as needing them |
 | `cache_ttl` | `"1h"` keeps marked prefixes for an hour instead of five minutes, at a higher write price: worth it when you pause for longer than that |
 | `body` | Extra request fields, merged last. `null` removes one. No place for credentials: use `headers` or `query` |
-| `price` | USD per 1M tokens, for cost estimates where the catalog has none. Without `cache_read`, cached input counts a quarter of `input`, for Claude a tenth |
+| `price` | USD per 1M tokens, for cost estimates where the catalog has none. Without `cache_read`, cached input counts a quarter of `input`, for Claude what Anthropic charges: a tenth, a twentieth or a fortieth, depending on the model |
 
 Matching explicit `provider:model` specs inherit the alias settings too.
 `headers` and `body` reach provider features pocket does not know. With this one,

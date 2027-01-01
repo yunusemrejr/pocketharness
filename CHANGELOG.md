@@ -39,7 +39,8 @@ provider entries, and less time spent between model and tool.
   Fireworks, xAI, Cloudflare), support `cache_ttl: "1h"`, and leave one-off
   prompts out of the cache.
 - Price cache reads and writes separately. Without a published price, Claude's
-  cached input counts a tenth of the input price; it used to count a quarter.
+  cached input counts what Anthropic charges for that model, a tenth of the input
+  price or less; it used to count a quarter.
 - `make bench-cache` measures all of this offline and fails when it regresses.
 
 **Providers**

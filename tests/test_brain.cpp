@@ -368,9 +368,16 @@ TEST(catalog_Fills_In_What_The_Config_Leaves_Open) {
     const ResolvedModel plain = applied("some-model");
     CHECK(plain.context == 200000 && plain.options.inPrice == 2 && plain.options.outPrice == 9);
     CHECK(plain.options.cacheReadPrice == -1);
-    CHECK(std::fabs(applied("claude-sonnet-5-6").options.cacheReadPrice - 0.2) < 1e-9);  // known to be that cheap
+    // What Anthropic charges for cached input, as a share of the input price.
+    for (const auto& [id, share] : std::vector<std::pair<std::string, double>>{
+             {"claude-haiku-5-5", 0.1}, {"claude-opus-5", 0.1}, {"anthropic/claude-sonnet-4.6", 0.1}, {"claude-sonnet-5-6", 0.05},
+             {"anthropic/claude-opus-5.5", 0.05}, {"claude-fable-5", 0.1}, {"claude-fable-5-2", 0.025}, {"claude-mythos-5-1", 0.025}})
+        if (std::fabs(applied(id).options.cacheReadPrice - 2 * share) > 1e-9) return "wrong share for " + id;
     published.cacheReadPrice = 0.1;
-    CHECK(applied("claude-sonnet-5-6").options.cacheReadPrice == 0.1);
+    published.cacheWritePrice = 2.5;
+    CHECK(applied("claude-sonnet-5-6").options.cacheReadPrice == 0.1 && applied("some-model").options.cacheWritePrice == 2.5);
+    m.options.cacheTtl = "1h";  // which the published price is not for
+    CHECK(applied("some-model").options.cacheWritePrice == -1);
     return "";
 }
 

@@ -136,6 +136,7 @@ struct ClaudeTraits {
     bool thinksUnasked = false;  // 5+: leaving the thinking field out does not turn it off
     bool canDisable = false;     // of those, the few that accept {"type":"disabled"}
     bool bindsReplay = false;    // thinking blocks are only valid in unedited history
+    double cachedShare = 0.1;    // what input from the cache costs, as a share of the input price
 };
 ClaudeTraits claudeTraits(const std::string& modelId);
 

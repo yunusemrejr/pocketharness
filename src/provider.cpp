@@ -320,6 +320,7 @@ ClaudeTraits claudeTraits(const std::string& modelId) {
     t.thinksUnasked = v >= 500;
     t.canDisable = (family == "opus" && v == 500) || (family == "sonnet" && v == 500) || (family == "haiku" && v == 505);
     t.bindsReplay = v >= (fable ? 501 : 505);
+    if (t.bindsReplay && family != "haiku") t.cachedShare = fable ? 0.025 : 0.05;
     return t;
 }
 
