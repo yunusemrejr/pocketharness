@@ -418,7 +418,7 @@ std::map<std::string, double> decisionsCall(const std::string& model, const json
         return out;
     }
     reportActivity(activity, engine + " running (" + std::to_string(qs.size()) + " questions)");
-    auto r = httpRequest("https://openrouter.ai/api/alpha/decisions", std::string("Authorization: Bearer ") + key,
+    auto r = httpRequest("https://openrouter.ai/api/v1/decisions", std::string("Authorization: Bearer ") + key,
                          payload, 15000, {}, cancel);
     if (!r.ok) {
         // Endpoint unreachable (not a per-model 4xx): a backup model there would stall too.
