@@ -75,6 +75,8 @@ provider entries, and less time spent between model and tool.
   folders, so behind some company proxies every request failed.
 - Send streamed reasoning back to OpenRouter in the order it came. Encrypted
   pieces with the same number, or none, were glued together and lost their use.
+- Leave models that only take batch jobs out of the picker. OpenRouter lists more
+  than ninety, at half the price, and none of them can chat.
 
 **Sandbox**
 

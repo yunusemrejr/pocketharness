@@ -326,6 +326,18 @@ TEST(catalog_Parses_OpenRouter_And_Bare_Shapes) {
     return "";
 }
 
+TEST(catalog_Leaves_Out_What_Only_Takes_Batch_Jobs) {
+    auto c = parseCatalog("openrouter", R"({"data":[
+        {"id":"a/opus","endpoints":["/api/v1/chat/completions","/api/v1/messages"]},
+        {"id":"a/opus:batch","endpoints":["/api/v1/batches"]},
+        {"id":"a/both","endpoints":["/api/v1/batches","/api/v1/chat/completions"]},
+        {"id":"a/unsaid"},{"id":"a/none","endpoints":[]}]})");
+    std::vector<std::string> ids;
+    for (const auto& m : c) ids.push_back(m.id);
+    CHECK_EQ(join(ids, " "), "a/opus a/both a/unsaid a/none");
+    return "";
+}
+
 TEST(catalog_Records_Mandatory_Reasoning_Floor) {
     auto c = parseCatalog("openrouter", R"({"data":[
         {"id":"z/must","supported_parameters":["reasoning"],

@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <time.h>
 
+#include <algorithm>
 #include <mutex>
 #include <thread>
 
@@ -92,6 +93,10 @@ std::vector<CatalogModel> parseCatalog(const std::string& provider, const std::s
             type == "rerank" || type == "moderation" || lid.find("embed") != std::string::npos ||
             lid.find("whisper") != std::string::npos || lid.find("tts") != std::string::npos ||
             lid.find("rerank") != std::string::npos)
+            continue;
+        // OpenRouter's ":batch" variants, at half the price, take batch jobs only.
+        const auto& uses = e.at("endpoints").asArr();
+        if (!uses.empty() && std::all_of(uses.begin(), uses.end(), [](const json::Value& u) { return endsWith(u.asStr(), "/batches"); }))
             continue;
         for (const char* f : {"context_length", "context_window", "max_context", "max_context_length",
                               "max_model_len", "context", "inputTokenLimit", "max_input_tokens"}) {
