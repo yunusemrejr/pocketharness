@@ -222,6 +222,35 @@ void readContent(const json::Value& c, std::string& text, std::string& reasoning
     }
 }
 
+// The thoughts to send back, in the order they came. Pieces of one type belong
+// together until a signature closes them. Encrypted ones come whole: glued to
+// another, neither can be read. Their "index" is optional and adds nothing.
+void addThought(json::Array& thoughts, const json::Value& piece) {
+    if (!piece.isObj()) return;
+    const std::string& type = piece.at("type").asStr();
+    if (thoughts.empty() || type == "reasoning.encrypted" || (!type.empty() && type != thoughts.back().at("type").asStr()) ||
+        (!thoughts.back().at("signature").asStr().empty() && !piece.at("text").asStr().empty())) {
+        thoughts.push_back(piece);
+        return;
+    }
+    auto& open = thoughts.back().asObj();
+    for (const auto& [key, value] : piece.asObj()) {
+        if ((key == "text" || key == "summary") && value.isStr()) appendTo(open, key.c_str(), value.asStr());
+        else if (auto& have = open[key]; have.isNull() || (have.isStr() && have.asStr().empty())) have = value;
+    }
+}
+
+// Claude and Gemini check signatures, so text without one cannot go back to
+// them. OpenRouter's own SDK leaves it out as well.
+void keepThoughts(json::Object& replay, json::Array thoughts) {
+    thoughts.erase(std::remove_if(thoughts.begin(), thoughts.end(), [](const json::Value& t) {
+        const std::string& format = t.at("format").asStr();
+        return t.at("type").asStr() == "reasoning.text" && t.at("signature").asStr().empty() &&
+               (startsWith(format, "anthropic-claude") || startsWith(format, "google-gemini"));
+    }), thoughts.end());
+    if (!thoughts.empty()) replay["reasoning_details"] = std::move(thoughts);
+}
+
 // Why a request was declined: {"category": "cyber", "explanation": "..."}.
 std::string refusalDetail(const json::Value& details) {
     std::string category = details.at("category").asStr(), why = details.at("explanation").asStr();
@@ -809,21 +838,10 @@ void OpenAiStreamAcc::feed(const json::Value& p) {
         readContent(delta.at("reasoning_content"), reasoning, reasoning);
         if (reasoning.size() == preview) readContent(delta.at("reasoning"), reasoning, reasoning);
         const bool previewed = reasoning.size() != preview;  // the details repeat the same text
-        const auto& rds = delta.at("reasoning_details");
-        if (rds.isArr()) {
-            for (const auto& rd : rds.asArr()) {
-                if (!previewed) reasoning += rd.at("text").asStr() + rd.at("summary").asStr();
-                long idx = streamIndex(rd.at("index"));
-                if (idx < 0 || idx >= 64) { error = "invalid reasoning index"; return; }
-                if ((size_t)idx >= details.size()) details.resize(idx + 1, json::Object{});
-                for (const auto& [key, val] : rd.asObj()) {
-                    auto& o = details[idx].asObj();
-                    if (key == "text" || key == "summary" || key == "data" || key == "signature") {
-                        if (val.isStr()) appendTo(o, key.c_str(), val.asStr());
-                        else if (!o.count(key)) o[key] = val;
-                    } else o[key] = val;
-                }
-            }
+        for (const auto& rd : delta.at("reasoning_details").asArr()) {
+            if (!previewed) reasoning += rd.at("text").asStr() + rd.at("summary").asStr();
+            addThought(details, rd);
+            if (details.size() > 1024) { error = "too many reasoning entries"; return; }
         }
         const auto& tcs = delta.at("tool_calls");
         if (tcs.isArr()) {
@@ -862,7 +880,7 @@ ChatResponse OpenAiStreamAcc::finish() {
     r.error = error;
     r.stopReason = stopReason;
     r.replay = json::Object{};
-    if (!details.empty()) r.replay.asObj()["reasoning_details"] = details;
+    if (!details.empty()) keepThoughts(r.replay.asObj(), details);
     else if (!reasoning.empty()) r.replay.asObj()["reasoning_content"] = reasoning;
     for (auto& pe : pend) {
         if (pe.name.empty() && pe.id.empty()) continue;
@@ -970,8 +988,8 @@ Result<ChatResponse> parseOpenAiResponse(const json::Value& v) {
     readContent(msg.at("refusal"), r.text, r.reasoning);
     r.stopReason = choices.at(0).at("finish_reason").asStr();
     r.replay = json::Object{};
-    for (const char* key : {"reasoning_content", "reasoning_details"})
-        if (msg.has(key)) r.replay.asObj()[key] = msg.at(key);
+    if (msg.has("reasoning_content")) r.replay.asObj()["reasoning_content"] = msg.at("reasoning_content");
+    keepThoughts(r.replay.asObj(), msg.at("reasoning_details").asArr());
     const auto& tcs = msg.at("tool_calls");
     if (tcs.isArr()) {
         for (const auto& tc : tcs.asArr()) {

@@ -73,6 +73,8 @@ provider entries, and less time spent between model and tool.
 - Let `curl` read the certificates named by `SSL_CERT_FILE`, `SSL_CERT_DIR` and
   `CURL_CA_BUNDLE` wherever they are. Its sandbox hid them outside the system
   folders, so behind some company proxies every request failed.
+- Send streamed reasoning back to OpenRouter in the order it came. Encrypted
+  pieces with the same number, or none, were glued together and lost their use.
 
 **Sandbox**
 

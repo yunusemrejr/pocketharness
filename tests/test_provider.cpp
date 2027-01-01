@@ -792,11 +792,57 @@ TEST(provider_Stream_Error_Preserves_Reported_Usage) {
     return "";
 }
 
+TEST(provider_Streamed_Thoughts_Go_Back_As_They_Came) {
+    auto collected = [](std::vector<const char*> pieces) {
+        OpenAiStreamAcc acc;
+        for (const char* piece : pieces)
+            acc.feed(json::parse(std::string(R"({"choices":[{"delta":{"reasoning_details":[)") + piece + "]}}]}").value);
+        ChatResponse r = acc.finish();
+        return r.error.empty() ? json::stringify(r.replay) : r.error;
+    };
+    // Claude: text, its signature, a second thought that got the same index, and a redacted one.
+    CHECK_EQ(collected({R"({"type":"reasoning.text","text":"Let me ","signature":null,"format":"anthropic-claude-v1","index":0})",
+                        R"({"type":"reasoning.text","text":"look.","format":"anthropic-claude-v1","index":0})",
+                        R"({"type":"reasoning.text","text":"","signature":"S1","format":"anthropic-claude-v1","index":0})",
+                        R"({"type":"reasoning.text","signature":"S1","format":"anthropic-claude-v1","index":0})",
+                        R"({"type":"reasoning.text","text":"Now this.","signature":"","format":"anthropic-claude-v1","index":0})",
+                        R"({"type":"reasoning.text","signature":"S2","format":"anthropic-claude-v1","index":0})",
+                        R"({"type":"reasoning.encrypted","data":"R1","format":"anthropic-claude-v1","index":5})"}),
+             R"({"reasoning_details":[{"format":"anthropic-claude-v1","index":0,"signature":"S1","text":"Let me look.","type":"reasoning.text"},)"
+             R"({"format":"anthropic-claude-v1","index":0,"signature":"S2","text":"Now this.","type":"reasoning.text"},)"
+             R"({"data":"R1","format":"anthropic-claude-v1","index":5,"type":"reasoning.encrypted"}]})");
+    // OpenAI: a summary and the encrypted original, both at index 0.
+    CHECK_EQ(collected({R"({"type":"reasoning.summary","summary":"Plan: ","index":0})", R"({"type":"reasoning.summary","summary":"read","index":1})",
+                        R"({"type":"reasoning.encrypted","data":"AA","id":"rs_1","index":0})"}),
+             R"({"reasoning_details":[{"index":0,"summary":"Plan: read","type":"reasoning.summary"},{"data":"AA","id":"rs_1","index":0,"type":"reasoning.encrypted"}]})");
+    // Gemini: one signature per call, without any index. Its unsigned text cannot go back.
+    CHECK_EQ(collected({R"({"type":"reasoning.text","text":"Hm.","format":"google-gemini-v1"})",
+                        R"({"type":"reasoning.encrypted","data":"G1","id":"c1","format":"google-gemini-v1"})",
+                        R"({"type":"reasoning.encrypted","data":"G2","id":"c2","format":"google-gemini-v1"})"}),
+             R"({"reasoning_details":[{"data":"G1","format":"google-gemini-v1","id":"c1","type":"reasoning.encrypted"},)"
+             R"({"data":"G2","format":"google-gemini-v1","id":"c2","type":"reasoning.encrypted"}]})");
+    CHECK_EQ(collected({R"({"type":"reasoning.text","text":"Hm.","format":"google-gemini-v1","index":0})"}), "{}");
+    // Everyone else signs nothing, and some count up with every piece.
+    CHECK_EQ(collected({R"({"type":"reasoning.text","text":"a","format":"unknown","index":7})", R"({"type":"reasoning.text","text":"b","format":"unknown","index":8})",
+                        R"({"type":"reasoning.text","text":"c","format":"unknown","index":9000})"}),
+             R"({"reasoning_details":[{"format":"unknown","index":7,"text":"abc","type":"reasoning.text"}]})");
+    // Different types never mix.
+    CHECK_EQ(collected({R"({"type":"reasoning.summary","summary":"Plan"})", R"({"type":"reasoning.text","text":"Look"})",
+                        R"({"type":"reasoning.encrypted","data":"E"})", R"({"type":"reasoning.text","text":"Act"})"}),
+             R"({"reasoning_details":[{"summary":"Plan","type":"reasoning.summary"},{"text":"Look","type":"reasoning.text"},)"
+             R"({"data":"E","type":"reasoning.encrypted"},{"text":"Act","type":"reasoning.text"}]})");
+    CHECK_EQ(collected(std::vector<const char*>(1025, R"({"type":"reasoning.encrypted","data":"x"})")), "too many reasoning entries");
+    // A whole reply instead of a stream follows the same rule.
+    auto whole = parseOpenAiResponse(json::parse(R"({"choices":[{"message":{"content":"ok","reasoning_details":[
+        {"type":"reasoning.text","text":"unsigned","format":"anthropic-claude-v1"},{"type":"reasoning.text","text":"t","signature":"S","format":"anthropic-claude-v1"}]}}]})").value);
+    CHECK_EQ(json::stringify(whole.value.replay), R"({"reasoning_details":[{"format":"anthropic-claude-v1","signature":"S","text":"t","type":"reasoning.text"}]})");
+    return "";
+}
+
 TEST(provider_Stream_Errors_Are_Final) {
     // Whatever follows, a call that lost a piece on the way must not run.
     auto event = [](const char* text) { return json::parse(text).value; };
-    for (const char* fault : {R"({"error":{"message":"upstream closed"}})", R"({"choices":[{"delta":{"tool_calls":[{"index":64,"function":{"arguments":"x"}}]}}]})",
-                              R"({"choices":[{"delta":{"reasoning_details":[{"index":-1,"text":"x"}]}}]})"}) {
+    for (const char* fault : {R"({"error":{"message":"upstream closed"}})", R"({"choices":[{"delta":{"tool_calls":[{"index":64,"function":{"arguments":"x"}}]}}]})"}) {
         OpenAiStreamAcc acc;
         acc.feed(event(R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"bash","arguments":"{\"cmd\":\"rm -rf /tmp/build"}}]}}]})"));
         acc.feed(event(fault));
