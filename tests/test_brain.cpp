@@ -802,6 +802,7 @@ TEST(oversee_Concurrent_Judge_Warm_Registers_Once_And_Leaks_Nothing) {
     for (auto& t : warmers) t.join();
     judgeShutdown();  // drop the share so the accounting is back to zero
     int after = openFdCount();
+    rmRf(home);
     // One users-file descriptor is the most a correct registration can hold.
     CHECK(after <= before + 1);
     return "";

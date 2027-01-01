@@ -41,11 +41,11 @@ std::string setup() {
     // /tmp for the kernel-confinement test to be meaningful.
     std::string homeBase = privateScratch();
     if (homeBase.empty()) return "mkdir outside-tmp fixture";
-    static std::string g_homeBase = homeBase;
+    static const std::string made[] = {base, homeBase};
     static bool cleaned = false;
     if (!cleaned) {
         cleaned = true;
-        atexit([] { rmRf(g_homeBase); });
+        atexit([] { for (const auto& dir : made) rmRf(dir); });
     }
     g_outside = homeBase + "/outside";
     if (!ensureDir(g_ws + "/sub", 0755).ok) return "mkdir ws";
