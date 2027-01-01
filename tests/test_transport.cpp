@@ -507,6 +507,31 @@ TEST(transport_Refused_Levels_Settle_On_What_The_Endpoint_Takes) {
     return "";
 }
 
+// Saving a quarter of the price is not worth losing the reply over.
+TEST(transport_A_Refused_Cache_Opt_Out_Is_Left_Out) {
+    const std::string dir = makeTempDir("pocket-http-optout");
+    HomeGuard home(dir);
+    LocalServer server(3, [](size_t n, const std::string&) {
+        return n ? http(R"({"choices":[{"message":{"content":"ok"}}]})")
+                 : http(R"({"error":{"message":"Unknown parameter: 'prompt_cache_options'."}})", 400);
+    });
+    ChatRequest req = requestFor(server);
+    req.model.provider.name = "openrouter";
+    req.model.model = "openai/gpt-6.2-sol";
+    req.model.options.inPrice = 2;
+    req.model.options.cacheWritePrice = 2.5;
+    req.sessionTag = "s-1";
+    req.reusePrefix = false;
+    CHECK(chatRequest(req, {}).ok && chatRequest(req, {}).ok);  // the second call already knows
+    CHECK_EQ(server.requests.size(), (size_t)3);
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK((server.requests[i].find("prompt_cache_options") != std::string::npos) == (i == 0));
+        CHECK(server.requests[i].find("session_id") != std::string::npos);  // the rest stays
+    }
+    rmRf(dir);
+    return "";
+}
+
 TEST(transport_Refusals_Name_The_Reason) {
     std::string dir = makeTempDir("pocket-http-refusal");
     HomeGuard hg(dir);

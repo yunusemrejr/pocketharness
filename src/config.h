@@ -47,6 +47,7 @@ struct ModelOptions {
     std::string thinkOff{};
     std::string efforts{};  // learned: the only reasoning levels accepted, "low,medium,high"
     bool thinkingDisplay = true;  // learned: false where thinking.display is unknown
+    bool cacheOptOut = true;      // learned: false where prompt_cache_options is unknown
     long maxOutput = 0;     // most tokens the model can reply with, published or learned; 0 unknown
     json::Value body{};  // extra request fields, merged last; null removes one
     // USD per 1M tokens, -1 unknown. Config wins over the catalog.

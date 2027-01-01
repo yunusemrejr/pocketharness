@@ -540,6 +540,7 @@ std::string quirkFromError(const std::string& err, const SentFeatures& sent) {
     if (says("use " + other) || says("use '" + other) || says("use `" + other) || says("use \"" + other)) return other;
     if (long cap = outputCapIn(e.substr(8), sent.maxTokens); cap > 0) return "max_output=" + std::to_string(cap);
     if (says("max_completion_tokens")) return other;
+    if (says("prompt_cache_options")) return "no_cache_opt_out";
     if (sent.cacheMarks && says("cache_control")) return sent.cacheTtl && says("ttl") ? "no_cache_ttl" : "no_cache_marks";
     // Complaints about the shape of the history are not a missing capability:
     // retry this one request differently and learn nothing.

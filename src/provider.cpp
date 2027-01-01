@@ -451,7 +451,8 @@ json::Value buildOpenAiBody(const ChatRequest& req, bool withSystem) {
         b["provider"] = json::Object{{"order", json::Array{req.model.routing}}, {"allow_fallbacks", false}};
     // OpenAI's models since GPT-5.6 store every prompt unasked and charge a
     // quarter extra for it. Nothing is stored without marks in this mode.
-    if (openRouter && fromOpenAi(req.model.model) && opt.promptCache && !req.reusePrefix && opt.cacheWritePrice > opt.inPrice)
+    if (openRouter && fromOpenAi(req.model.model) && opt.promptCache && opt.cacheOptOut && !req.reusePrefix &&
+        opt.cacheWritePrice > opt.inPrice)
         b["prompt_cache_options"] = json::Object{{"mode", "explicit"}};
     return finishBody(std::move(b), req);
 }
@@ -1674,6 +1675,7 @@ bool applyQuirk(ModelOptions& o, const std::string& quirk) {
     if (quirk == "no_stream_usage") return set(o.streamUsage, false);
     if (quirk == "no_cache_marks") return set(o.promptCache, false);
     if (quirk == "no_cache_ttl") return set(o.cacheTtl, S());
+    if (quirk == "no_cache_opt_out") return set(o.cacheOptOut, false);
     if (quirk == "max_tokens" || quirk == "max_completion_tokens") return set(o.tokenParameter, quirk);
     if (startsWith(quirk, "efforts=")) return set(o.efforts, quirk.substr(8));
     if (startsWith(quirk, "max_output=")) return set(o.maxOutput, atol(quirk.c_str() + 11));
