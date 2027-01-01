@@ -460,12 +460,12 @@ TEST(kit_Csv_Seo_And_Bench_Commands) {
     auto bench = kitCall({"bench", "-n", "2", "-w", "0", "true"});
     CHECK(bench.code == 0 && bench.out.find("2 run(s) after 0 warmup") != std::string::npos);
     CHECK(kitCall({"bench", "-n", "1", "exit 2"}).code == 1);
-    // Every other run takes 100 ms: the median lies halfway, not at the slower half.
+    // The second run takes 100 ms longer. The median of two lies halfway, where
+    // their mean is, however long this machine needs to start a shell.
     auto uneven = kitCall({"bench", "-n", "2", "-w", "0", "if [ -e " + dir + "/slow ]; then sleep .1; else touch " + dir + "/slow; fi"});
-    const size_t median = uneven.out.find("median ");
-    CHECK(uneven.code == 0 && median != std::string::npos);
-    const double half = atof(uneven.out.c_str() + median + 7);
-    CHECK(half > 45 && half < 95);
+    const size_t median = uneven.out.find("median "), mean = uneven.out.find("mean ");
+    CHECK(uneven.code == 0 && median != std::string::npos && mean != std::string::npos);
+    CHECK(std::fabs(atof(uneven.out.c_str() + median + 7) - atof(uneven.out.c_str() + mean + 5)) < 0.02);
     CHECK(kitCall({"wait", "1", "0.3"}).code == 1);
     rmRf(dir);
     return "";
