@@ -75,6 +75,7 @@ struct ChildSpec {
     std::string workspace;
     std::string sessionTmp;   // RW scratch (also contains the fake HOME)
     std::string providerTmp;  // RW staging dir, provider curl only (parent-owned 0700)
+    std::vector<std::string> providerRead{};  // certificates, provider curl only
     bool allowNet = false;
     bool unsafe = false;
     // Trusted harness networking: minimal Landlock/seccomp profile instead of

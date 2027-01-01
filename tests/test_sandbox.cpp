@@ -401,6 +401,35 @@ TEST(sandbox_Child_Landlock_And_NoNewPrivs) {
     return "";
 }
 
+TEST(sandbox_Provider_Curl_Reads_Its_Certificates_Only) {
+    CHECK(setup().empty());
+    if (!sandboxCaps().landlock) return "";
+    const std::string tmp = makeTempDir("pocket-sbcert"), file = tmp + "/corp.pem", folder = tmp + "/certs";
+    CHECK(ensureDir(tmp + "/stage", 0700).ok && ensureDir(folder, 0700).ok);
+    for (const std::string& path : {file, folder + "/a.pem", tmp + "/id_ed25519"}) CHECK(atomicWriteFile(path, "content").ok);
+    ChildSpec cs;
+    cs.providerCurl = true;
+    cs.providerTmp = tmp + "/stage";
+    cs.providerRead = {file, folder, tmp + "/missing"};
+    auto reads = [&](const std::string& path) {
+        SpawnOpts o;
+        o.exe = "/bin/cat";
+        o.argv = {"cat", path};
+        o.env = {"PATH=/usr/bin:/bin"};
+        o.childSetup = [cs]() { childEnterSandbox(cs); };
+        return spawn(o).out == "content";
+    };
+    CHECK(reads(file) && reads(folder + "/a.pem") && !reads(tmp + "/id_ed25519"));
+    SpawnOpts o;
+    o.exe = "/bin/sh";
+    o.argv = {"sh", "-c", "echo changed >> " + file};
+    o.env = {"PATH=/usr/bin:/bin"};
+    o.childSetup = [cs]() { childEnterSandbox(cs); };
+    CHECK(spawn(o).exitCode != 0 && reads(file));
+    rmRf(tmp);
+    return "";
+}
+
 TEST(sandbox_Child_Cannot_Read_Other_Processes) {
     CHECK(setup().empty());
     if (!sandboxCaps().landlock) return "";

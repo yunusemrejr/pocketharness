@@ -93,6 +93,37 @@ TEST(transport_Throwing_Callback_Cleans_Private_Request_Staging) {
     return "";
 }
 
+// Behind a company proxy the certificate is often a file in the home folder.
+TEST(transport_Certificates_Can_Be_Anywhere) {
+    const std::string dir = makeTempDir("pocket-http-cert"), file = dir + "/corp.pem";
+    HomeGuard hg(dir);
+    CHECK(atomicWriteFile(file, R"(-----BEGIN CERTIFICATE-----
+MIIBgzCCASmgAwIBAgIUTHvh6Q2ri99EnSK5mWrk+2CJD90wCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLcG9ja2V0LXRlc3QwIBcNMjcwMTAxMTk1NjQyWhgPMjEyNjEy
+MDgxOTU2NDJaMBYxFDASBgNVBAMMC3BvY2tldC10ZXN0MFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEDgoULQiMbmTohdOqfBohaL1dysS/0u9qGvnQnO49bdV9STDe
+Zc7t2ILXJbRt5iBo8rwCmuYwpH8J2Xghu40PQaNTMFEwHQYDVR0OBBYEFE0x3i7d
+Np8qXSvRs8YkbVm7Jn2XMB8GA1UdIwQYMBaAFE0x3i7dNp8qXSvRs8YkbVm7Jn2X
+MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgCxVCsWkk13IJAXTK
+N+P/AQPdkuOfH/xY1193yFSIQssCIQC8ldqDkv8jDS7W1isPajXaxhXAOwWSFjL+
+5yYf3oMTrA==
+-----END CERTIFICATE-----
+)").ok);
+    LocalServer silent(0, nullptr);  // takes connections and never answers
+    HttpCall call;
+    call.url = "https" + silent.url.substr(4);
+    call.timeoutMs = 300;
+    for (const char* name : {"SSL_CERT_FILE", "CURL_CA_BUNDLE"}) {
+        EnvGuard certificate(name, file);
+        const HttpReply r = httpCall(call);
+        CHECK(r.timedOut);  // not "error setting certificate file"
+    }
+    EnvGuard missing("CURL_CA_BUNDLE", dir + "/missing.pem");
+    CHECK(httpCall(call).error.find("missing.pem") != std::string::npos);
+    rmRf(dir);
+    return "";
+}
+
 // Whatever ends pocket in mid-request must not leave a key on the disk.
 TEST(transport_No_File_Holds_The_Key) {
     std::string dir = makeTempDir("pocket-http-key");

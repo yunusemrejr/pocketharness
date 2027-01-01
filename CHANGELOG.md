@@ -70,6 +70,9 @@ provider entries, and less time spent between model and tool.
 - Mask keys that a provider repeats in its errors, which end up in session files,
   and refuse credentials in `body`, where other processes could read them.
 - Name misspelled config keys instead of ignoring them.
+- Let `curl` read the certificates named by `SSL_CERT_FILE`, `SSL_CERT_DIR` and
+  `CURL_CA_BUNDLE` wherever they are. Its sandbox hid them outside the system
+  folders, so behind some company proxies every request failed.
 
 **Sandbox**
 

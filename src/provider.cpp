@@ -18,6 +18,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <sstream>
 
 #include "brain.h"
 #include "catalog.h"
@@ -234,6 +235,17 @@ std::vector<std::string> providerEnv(const std::string& stage) {
                              "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE"})
         if (const char* v = getenv(name)) env.push_back(std::string(name) + "=" + v);
     return env;
+}
+
+// Where those certificates are. Behind a company proxy that is often the home
+// folder, which curl's sandbox hides. The folder variable can name several.
+std::vector<std::string> certificatePaths() {
+    std::vector<std::string> paths;
+    for (const char* name : {"SSL_CERT_FILE", "CURL_CA_BUNDLE"})
+        if (const char* v = getenv(name)) paths.push_back(v);
+    std::istringstream folders(getenv("SSL_CERT_DIR") ? getenv("SSL_CERT_DIR") : "");
+    for (std::string folder; std::getline(folders, folder, ':');) paths.push_back(folder);
+    return paths;
 }
 
 }  // namespace
@@ -1229,6 +1241,7 @@ HttpReply httpCall(const HttpCall& call) {
     ChildSpec cs;
     cs.providerCurl = true;
     cs.providerTmp = stage;
+    cs.providerRead = certificatePaths();
     o.childSetup = [cs]() { childEnterSandbox(cs); };
     const int64_t begun = nowMs();
     SpawnResult r = spawn(o);

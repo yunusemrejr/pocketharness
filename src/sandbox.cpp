@@ -791,6 +791,7 @@ int landlockConfine(const ChildSpec& spec, uint64_t* handledOut) {
     if (spec.providerCurl) {
         if (spec.providerTmp.empty() || !allowTree(spec.providerTmp.c_str(), rw, true))
             return -1;
+        for (const auto& path : spec.providerRead) allowTree(path.c_str(), ro & ~(uint64_t)LANDLOCK_ACCESS_FS_EXECUTE, false);
     } else {
         // Read-only profile: every tree the model can normally write is
         // granted read/execute only.
@@ -965,7 +966,7 @@ void childEnterSandbox(const ChildSpec& spec) {
     if (spec.unsafe) return;  // explicit escape hatch: no confinement
     if (spec.providerCurl) {
         // Trusted harness networking: NOT unconfined. Minimal profile: system
-        // read-only, staging dir read-write, network allowed, foreign-arch
+        // and certificates read-only, staging dir read-write, network allowed, foreign-arch
         // syscalls killed, tight rlimits. A compromised curl sees the key of
         // its own request, no other, and none of your files.
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {

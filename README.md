@@ -756,6 +756,8 @@ Per request, the harness stages the body in a fresh parent-only directory
 under the state dir, which is unlinked afterwards. URL, headers and key reach
 curl through a pipe (`-K -`): the key never appears in a file, argv, logs,
 sessions or child environments. PocketHarness ships no TLS/HTTP stack of its own.
+Behind a proxy, set what `curl` itself understands: `HTTPS_PROXY`, `NO_PROXY`, and
+`SSL_CERT_FILE`, `SSL_CERT_DIR` or `CURL_CA_BUNDLE` for a certificate of its own.
 
 Failed requests retry with backoff instead of failing the turn: transport
 errors and HTTP 429/5xx are retried up to 4 attempts (1s/2s/4s cooldowns,
@@ -1016,7 +1018,8 @@ Mechanisms (a few Linux primitives, not a policy framework):
   projects, and cloud credentials are simply unreachable. Provider `curl`
   gets its own tighter profile: system RO, per-request staging dir RW,
   network allowed, foreign-arch syscalls killed, tight rlimits. Its environment
-  excludes unrelated secrets; only proxy and CA configuration is retained.
+  excludes unrelated secrets; only proxy and CA configuration is retained, and
+  the files named by `SSL_CERT_FILE`, `SSL_CERT_DIR` and `CURL_CA_BUNDLE` are RO.
   Ambient curl config files and authenticated redirects are disabled, and
   loopback connections bypass proxies.
   Versioned Node runtimes already selected by PATH under nvm, Volta, fnm,
