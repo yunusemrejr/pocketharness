@@ -119,6 +119,7 @@ N+P/AQPdkuOfH/xY1193yFSIQssCIQC8ldqDkv8jDS7W1isPajXaxhXAOwWSFjL+
         CHECK(r.timedOut);  // not "error setting certificate file"
     }
     EnvGuard missing("CURL_CA_BUNDLE", dir + "/missing.pem");
+    call.timeoutMs = 20000;  // fails at once
     CHECK(httpCall(call).error.find("missing.pem") != std::string::npos);
     rmRf(dir);
     return "";
