@@ -722,7 +722,7 @@ No per-vendor classes. Three protocol implementations driven by config data:
   reasoning replayed to the same model.
 
 **Self-maintaining catalog.** `stateDir()/catalog.json` merges every keyed
-provider's `/models` listing (context, reasoning support, vision, prices),
+provider's `/models` listing (context, reasoning, vision and tool support, prices),
 refreshed in a background thread once a day, so new model slugs appear
 without edits. A model the catalog marks as non-reasoning never receives
 effort parameters.

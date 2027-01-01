@@ -326,6 +326,21 @@ TEST(catalog_Parses_OpenRouter_And_Bare_Shapes) {
     return "";
 }
 
+TEST(catalog_Says_Which_Models_Cannot_Call_Tools) {
+    auto c = parseCatalog("openrouter", R"({"data":[{"id":"a/draw","context_length":8192,"supported_parameters":["temperature"]},
+        {"id":"a/code","supported_parameters":["temperature","tools"]},{"id":"a/router","supported_parameters":[]},{"id":"a/unsaid"}]})");
+    std::vector<std::string> labels;
+    for (const auto& m : c) labels.push_back(catalogLabel(m));
+    CHECK_EQ(join(labels, "|"), "openrouter:a/draw  8k  no tools|openrouter:a/code|openrouter:a/router|openrouter:a/unsaid");
+    const std::string home = makeTempDir("pocket-catalog");
+    HomeGuard hg(home);
+    CHECK(ensureDir(stateDir(), 0700).ok);
+    CHECK(atomicWriteFile(stateDir() + "/catalog.json", R"({"providers":{"openrouter":{"models":[{"id":"a/draw","notools":true}]}}})", 0600).ok);
+    CHECK_EQ(catalogLabel(catalogLoad(defaultConfig()).at(0)), "openrouter:a/draw  no tools");
+    rmRf(home);
+    return "";
+}
+
 TEST(catalog_Leaves_Out_What_Only_Takes_Batch_Jobs) {
     auto c = parseCatalog("openrouter", R"({"data":[
         {"id":"a/opus","endpoints":["/api/v1/chat/completions","/api/v1/messages"]},

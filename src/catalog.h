@@ -19,6 +19,7 @@ struct CatalogModel {
     int reasoning = -1;  // -1 unknown, 0 no, 1 yes (published supported_parameters)
     std::string floor;   // mandatory reasoner: its lowest supported effort ("" = can be disabled)
     bool vision = false;
+    bool noTools = false;  // published parameters leave tools out: no good as the main model
     double inPrice = -1, outPrice = -1;  // USD per 1M tokens, -1 unknown
     double cacheReadPrice = -1, cacheWritePrice = -1;
 };

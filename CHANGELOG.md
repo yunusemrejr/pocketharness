@@ -77,7 +77,8 @@ provider entries, and less time spent between model and tool.
 - Send streamed reasoning back to OpenRouter in the order it came. Encrypted
   pieces with the same number, or none, were glued together and lost their use.
 - Leave models that only take batch jobs out of the picker. OpenRouter lists more
-  than ninety, at half the price, and none of them can chat.
+  than ninety, at half the price, and none of them can chat. Say "no tools" next
+  to models that cannot call any: they can review, but not do the work.
 - Ask the Jev and Span judges at OpenRouter's permanent address, not the trial one.
 
 **Sandbox**

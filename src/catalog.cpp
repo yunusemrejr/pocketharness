@@ -35,6 +35,7 @@ json::Value toJson(const CatalogModel& m) {
     if (m.reasoning >= 0) o["think"] = (long)m.reasoning;
     if (!m.floor.empty()) o["floor"] = m.floor;
     if (m.vision) o["vision"] = true;
+    if (m.noTools) o["notools"] = true;
     if (m.inPrice >= 0) o["in"] = m.inPrice;
     if (m.outPrice >= 0) o["out"] = m.outPrice;
     if (m.cacheReadPrice >= 0) o["cr"] = m.cacheReadPrice;
@@ -51,6 +52,7 @@ CatalogModel fromJson(const std::string& provider, const json::Value& v) {
     m.reasoning = (int)v.at("think").asInt(-1);
     m.floor = v.at("floor").asStr();
     m.vision = v.at("vision").asBool();
+    m.noTools = v.at("notools").asBool();
     m.inPrice = v.at("in").asNum(-1);
     m.outPrice = v.at("out").asNum(-1);
     m.cacheReadPrice = v.at("cr").asNum(-1);
@@ -115,10 +117,13 @@ std::vector<CatalogModel> parseCatalog(const std::string& provider, const std::s
         const auto& sp = e.at("supported_parameters");
         if (sp.isArr()) {
             m.reasoning = 0;
-            for (const auto& p : sp.asArr())
+            m.noTools = !sp.asArr().empty();  // routers publish an empty list
+            for (const auto& p : sp.asArr()) {
+                if (p.asStr() == "tools") m.noTools = false;
                 if (p.asStr() == "reasoning" || p.asStr() == "include_reasoning" ||
                     p.asStr() == "reasoning_effort")
                     m.reasoning = 1;
+            }
         }
         // OpenRouter publishes whether reasoning can be turned off at all.
         const auto& rs = e.at("reasoning");
@@ -246,6 +251,7 @@ std::string catalogLabel(const CatalogModel& m) {
     }
     if (m.reasoning == 1) s += "  think";
     if (m.vision) s += "  vision";
+    if (m.noTools) s += "  no tools";
     return s;
 }
 
