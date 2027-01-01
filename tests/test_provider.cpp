@@ -831,6 +831,9 @@ TEST(provider_Streamed_Thoughts_Go_Back_As_They_Came) {
                         R"({"type":"reasoning.encrypted","data":"E"})", R"({"type":"reasoning.text","text":"Act"})"}),
              R"({"reasoning_details":[{"summary":"Plan","type":"reasoning.summary"},{"text":"Look","type":"reasoning.text"},)"
              R"({"data":"E","type":"reasoning.encrypted"},{"text":"Act","type":"reasoning.text"}]})");
+    // Nor do kinds of entries pocket has never heard of.
+    CHECK_EQ(collected({R"({"type":"reasoning.new","id":"1"})", R"({"type":"reasoning.new","id":"2"})"}),
+             R"({"reasoning_details":[{"id":"1","type":"reasoning.new"},{"id":"2","type":"reasoning.new"}]})");
     CHECK_EQ(collected(std::vector<const char*>(1025, R"({"type":"reasoning.encrypted","data":"x"})")), "too many reasoning entries");
     // A whole reply instead of a stream follows the same rule.
     auto whole = parseOpenAiResponse(json::parse(R"({"choices":[{"message":{"content":"ok","reasoning_details":[

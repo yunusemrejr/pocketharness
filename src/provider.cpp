@@ -222,13 +222,15 @@ void readContent(const json::Value& c, std::string& text, std::string& reasoning
     }
 }
 
-// The thoughts to send back, in the order they came. Pieces of one type belong
-// together until a signature closes them. Encrypted ones come whole: glued to
-// another, neither can be read. Their "index" is optional and adds nothing.
+// The thoughts to send back, in the order they came. Text and summaries come in
+// pieces, which belong together until a signature closes them. Everything else
+// comes whole: of two encrypted ones glued together, neither can be read. The
+// "index" is optional and adds nothing.
 void addThought(json::Array& thoughts, const json::Value& piece) {
     if (!piece.isObj()) return;
     const std::string& type = piece.at("type").asStr();
-    if (thoughts.empty() || type == "reasoning.encrypted" || (!type.empty() && type != thoughts.back().at("type").asStr()) ||
+    const bool whole = !type.empty() && type != "reasoning.text" && type != "reasoning.summary";
+    if (thoughts.empty() || whole || (!type.empty() && type != thoughts.back().at("type").asStr()) ||
         (!thoughts.back().at("signature").asStr().empty() && !piece.at("text").asStr().empty())) {
         thoughts.push_back(piece);
         return;
